@@ -1,0 +1,6 @@
+{
+  "name": "ClassMesh P2P",
+  "description": "Partage de fichiers hors-ligne haute vitesse pour salles de classe avec architecture hybride Serveur Local + WebRTC Mesh P2P.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
