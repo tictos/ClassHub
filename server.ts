@@ -13,7 +13,15 @@ const PORT = Number.parseInt(process.env.PORT || '3000', 10);
 const IS_PROD = process.env.NODE_ENV === 'production';
 
 async function bootstrap() {
-  const { app, httpServer } = createHubServer(PORT);
+  const { app, httpServer, hotspotManager } = createHubServer(PORT);
+
+  const cleanupAndExit = () => {
+    void hotspotManager.stopAppHotspot().finally(() => {
+      process.exit(0);
+    });
+  };
+  process.once('SIGINT', cleanupAndExit);
+  process.once('SIGTERM', cleanupAndExit);
 
   // Serve public assets (manifest.webmanifest, sw.js, icons) in both dev and prod
   const publicDir = path.resolve(__dirname, 'public');

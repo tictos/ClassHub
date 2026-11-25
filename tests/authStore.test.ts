@@ -5,7 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { AuthStore } from '../server/authStore.ts';
 import { FileStore } from '../server/fileStore.ts';
-import { buildWifiQrPayload, classifyHotspotCapability } from '../server/hotspotManager.ts';
+import {
+  buildWifiQrPayload,
+  classifyHotspotCapability,
+  detectActiveMacHotspot,
+} from '../server/hotspotManager.ts';
+import { buildNetworkDiagnosticSummary } from '../server/networkDiagnostic.ts';
 
 test('AuthStore enforces exclusive single active Host lock and allows handover after release', () => {
   const auth = new AuthStore();
@@ -87,9 +92,27 @@ test('HotspotManager builds valid escaped Wi-Fi QR payloads and classifies OS ca
   assert.equal(buildWifiQrPayload('ClassMesh-Open', ''), 'WIFI:T:nopass;S:ClassMesh-Open;;');
 
   assert.equal(classifyHotspotCapability('win32', true).canAutoToggle, true);
+  assert.equal(classifyHotspotCapability('win32', true).canOpenOsSettings, true);
   assert.equal(classifyHotspotCapability('linux', true).canAutoToggle, true);
   assert.equal(classifyHotspotCapability('linux', false).canAutoToggle, false);
   assert.equal(classifyHotspotCapability('darwin', true).fallbackStatus, 'manual_os_required');
+  assert.equal(classifyHotspotCapability('darwin', true).canOpenOsSettings, true);
+
+  const macDiag = buildNetworkDiagnosticSummary(
+    [
+      {
+        name: 'bridge100',
+        address: '192.168.2.1',
+        mac: 'aa:bb:cc:dd:ee:09',
+        internal: false,
+        family: 'IPv4',
+      },
+    ],
+    3000,
+    'macbook-host',
+    'darwin'
+  );
+  assert.equal(detectActiveMacHotspot(macDiag), '192.168.2.1');
 });
 
 test('FileStore starts completely empty and only exposes files explicitly uploaded to the session vault', () => {

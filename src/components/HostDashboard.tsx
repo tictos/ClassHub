@@ -43,6 +43,7 @@ interface HostDashboardProps {
   onToggleOpenAccess: (enabled: boolean) => Promise<void>;
   onRefreshHotspot: () => Promise<void>;
   onRefreshNetwork: (preferredIp?: string) => Promise<void>;
+  onOpenOsHotspotSettings: () => Promise<string | null>;
   onGenerateWifiQr: (ssid: string, password: string) => Promise<void>;
   onPurgeSession: () => Promise<void>;
   onFileUploaded: (file: SharedFileMeta) => void;
@@ -64,6 +65,7 @@ export const HostDashboard: React.FC<HostDashboardProps> = ({
   onToggleOpenAccess,
   onRefreshHotspot,
   onRefreshNetwork,
+  onOpenOsHotspotSettings,
   onGenerateWifiQr,
   onPurgeSession,
   onFileUploaded,
@@ -77,6 +79,7 @@ export const HostDashboard: React.FC<HostDashboardProps> = ({
   const [showWifiQrForm, setShowWifiQrForm] = useState(false);
   const [wifiSsid, setWifiSsid] = useState(hotspot?.ssid || '');
   const [wifiPassword, setWifiPassword] = useState(hotspot?.password || '');
+  const [osSettingsNotice, setOsSettingsNotice] = useState<string | null>(null);
 
   const copyValue = async (key: string, value: string) => {
     try {
@@ -129,6 +132,19 @@ export const HostDashboard: React.FC<HostDashboardProps> = ({
     setBusyAction('network');
     try {
       await onRefreshNetwork(preferredIp);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleOpenOsSettings = async () => {
+    setBusyAction('ossettings');
+    try {
+      const msg = await onOpenOsHotspotSettings();
+      if (msg) {
+        setOsSettingsNotice(msg);
+        setTimeout(() => setOsSettingsNotice(null), 9000);
+      }
     } finally {
       setBusyAction(null);
     }
@@ -345,17 +361,35 @@ export const HostDashboard: React.FC<HostDashboardProps> = ({
                     type="button"
                     onClick={() => void handleHotspotRetry()}
                     disabled={busyAction === 'hotspot'}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 hover:bg-slate-100 dark:hover:bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-200 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 px-3 py-2 text-xs font-semibold text-white transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60"
                   >
-                    <RefreshCw
-                      className={`w-3.5 h-3.5 ${busyAction === 'hotspot' ? 'animate-spin' : ''}`}
-                      aria-hidden="true"
-                    />
-                    Relancer Hotspot
+                    <Wifi className="w-3.5 h-3.5" aria-hidden="true" />
+                    {hotspot.status === 'hotspot_active' ? 'Relancer le Wi-Fi autonome' : 'Créer le Wi-Fi sans box'}
+                  </button>
+                )}
+
+                {hotspot?.canOpenOsSettings && (
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenOsSettings()}
+                    disabled={busyAction === 'ossettings'}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-blue-300 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 hover:bg-blue-100 dark:hover:bg-blue-950/70 px-3 py-2 text-xs font-semibold text-blue-800 dark:text-blue-200 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60"
+                  >
+                    <Wifi className="w-3.5 h-3.5" aria-hidden="true" />
+                    {hotspot.platform === 'darwin' ? 'Ouvrir Partage macOS' : 'Réglages Hotspot PC'}
                   </button>
                 )}
               </div>
             </div>
+
+            {osSettingsNotice && (
+              <div
+                role="status"
+                className="mt-3 rounded-lg border border-blue-200 dark:border-blue-900 bg-blue-50 dark:bg-blue-950/40 px-3.5 py-2.5 text-xs font-medium text-blue-900 dark:text-blue-200"
+              >
+                {osSettingsNotice}
+              </div>
+            )}
 
             {diagnostic && !diagnostic.hasReachableLan && (
               <div
@@ -365,20 +399,20 @@ export const HostDashboard: React.FC<HostDashboardProps> = ({
               >
                 <div className="flex items-center gap-2 font-bold text-sm">
                   <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
-                  <span>Aucun réseau Wi-Fi / Hotspot actif détecté sur cet ordinateur</span>
+                  <span>Créer un réseau Wi-Fi autonome depuis ce PC (sans box ni internet)</span>
                 </div>
                 <p className="leading-relaxed">
-                  Le serveur fonctionne bien sur votre PC, mais sans lien Wi-Fi ou câble commun (<span className="font-mono">127.0.0.1</span> uniquement), les téléphones et autres PC ne peuvent pas encore le joindre.
+                  Le serveur fonctionne bien sur votre PC (<span className="font-mono">localhost:{diagnostic.port}</span>), mais votre carte Wi-Fi ne diffuse pas encore son propre point d’accès pour que les autres appareils puissent s’y connecter sans box.
                 </p>
                 <ol className="list-decimal list-inside space-y-1 text-amber-900 dark:text-amber-200/90">
                   <li>
-                    <strong>Solution la plus rapide (100 % hors-ligne) :</strong> activez le <strong>Point d’accès / Partage de connexion</strong> sur un smartphone (même <em>sans données mobiles / sans internet</em>) et connectez cet ordinateur + les élèves à ce Wi-Fi.
+                    <strong>Sur macOS (sans box ni câble) :</strong> cliquez sur <strong>Ouvrir Partage macOS</strong> → <em>Partage Internet</em> (ⓘ) → partager <strong>« Pont Thunderbolt »</strong> vers <strong>« Wi-Fi »</strong> puis activez : votre Mac diffuse son propre Wi-Fi (<span className="font-mono">192.168.2.1</span>).
                   </li>
                   <li>
-                    <strong>Ou :</strong> activez le <strong>Point d’accès sans fil</strong> de votre PC (Windows/Linux) ou un routeur Wi-Fi local sans internet.
+                    <strong>Sur Windows 10/11 &amp; Linux :</strong> cliquez sur <strong>Créer le Wi-Fi sans box</strong> pour diffuser automatiquement un réseau Wi-Fi direct depuis la carte Wi-Fi du PC (aucune box ni internet requis).
                   </li>
                   <li>
-                    Dès que la connexion est établie, l’adresse <span className="font-mono">192.168.x.x</span> et le QR Code se mettent à jour automatiquement (ou cliquez sur <strong>Actualiser l’IP</strong>).
+                    Dès que le point d’accès est actif, l’adresse locale (<span className="font-mono">192.168.x.x</span> / <span className="font-mono">10.42.0.1</span>) et le QR Code se mettent à jour automatiquement.
                   </li>
                 </ol>
               </div>

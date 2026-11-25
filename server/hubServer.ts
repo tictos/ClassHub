@@ -46,6 +46,7 @@ export interface HubInstance {
   authStore: AuthStore;
   fileStore: FileStore;
   swarm: SwarmCoordinator;
+  hotspotManager: HotspotManager;
 }
 
 export function createHubServer(port: number): HubInstance {
@@ -217,11 +218,12 @@ export function createHubServer(port: number): HubInstance {
 
       const session = claim.session;
       const pins = authStore.getPins();
+      // Start standalone offline Hotspot FIRST so any newly created AP IP (192.168.137.1 / 10.42.0.1 / 192.168.2.1)
+      // is immediately detected and encoded into diagnostic.hubUrl and the QR Code!
+      const initialDiag = inspectHostNetwork(port);
+      const hotspot = await hotspotManager.autoShareOnHostStart(initialDiag);
       const diagnostic = inspectHostNetwork(port);
-      const [qrBundle, hotspot] = await Promise.all([
-        buildHostQrDataUrl(originHint),
-        hotspotManager.autoShareOnHostStart(diagnostic),
-      ]);
+      const qrBundle = await buildHostQrDataUrl(originHint);
       const hubLock = getHubLockPayload();
       broadcastHubLock();
 
@@ -291,11 +293,10 @@ export function createHubServer(port: number): HubInstance {
   app.post('/api/host/hotspot/refresh', requireRoles('host'), async (req, res) => {
     try {
       const originHint = typeof req.body?.originHint === 'string' ? req.body.originHint : undefined;
+      const initialDiag = inspectHostNetwork(port);
+      const hotspot = await hotspotManager.autoShareOnHostStart(initialDiag);
       const diagnostic = inspectHostNetwork(port);
-      const [hotspot, qrBundle] = await Promise.all([
-        hotspotManager.autoShareOnHostStart(diagnostic),
-        buildHostQrDataUrl(originHint),
-      ]);
+      const qrBundle = await buildHostQrDataUrl(originHint);
       res.json({
         hotspot,
         diagnostic,
@@ -305,6 +306,12 @@ export function createHubServer(port: number): HubInstance {
     } catch {
       res.status(500).json({ error: 'Impossible d’actualiser le partage Hotspot.' });
     }
+  });
+
+  // --- Host: Open Native OS Hotspot / Internet Sharing Settings (1-click helper for macOS/Windows/Linux) ---
+  app.post('/api/host/hotspot/open-os-settings', requireRoles('host'), async (_req, res) => {
+    const result = await hotspotManager.openOsHotspotSettings();
+    res.status(result.ok ? 200 : 400).json(result);
   });
 
   // --- Host: Refresh Detected Network Interfaces & Optionally Pick Active LAN IP for QR Code ---
@@ -868,5 +875,5 @@ export function createHubServer(port: number): HubInstance {
     });
   });
 
-  return { app, httpServer, io, authStore, fileStore, swarm };
+  return { app, httpServer, io, authStore, fileStore, swarm, hotspotManager };
 }

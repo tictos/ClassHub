@@ -19,46 +19,47 @@ const GUIDE_DATA: Record<
 > = {
   windows: {
     label: 'Windows 10 / 11',
-    subtitle: 'Point d’accès sans fil intégré (jusqu’à 8 à 16 connexions directes, idéal avec 5 GHz)',
+    subtitle: 'Point d’accès Wi-Fi Direct autonome créé sans box ni internet (192.168.137.1)',
     capacity: '8–16 appareils directs (ou 30+ via routeur)',
     steps: [
       {
-        title: 'Ouvrir le Point d’accès sans fil mobile',
+        title: 'Création automatique du Wi-Fi autonome (sans box)',
         detail:
-          'Allez dans Paramètres → Réseau et Internet → Point d’accès sans fil mobile. Même sans connexion internet active, le partage local reste actif si une interface loopback ou Wi-Fi est prête.',
+          'Dès le lancement du Hub, ClassMesh démarre automatiquement un point d’accès Wi-Fi Direct standard (DIRECT-CM-ClassMesh) directement depuis la carte Wi-Fi du PC — même sans box Wi-Fi ni internet.',
+        tip: 'Le QR Code Wi-Fi et le mot de passe apparaissent automatiquement dans le tableau de bord Hôte.',
       },
       {
-        title: 'Forcer la bande 5 GHz',
+        title: 'Alternative manuelle (Point d’accès sans fil Windows)',
         detail:
-          'Cliquez sur Modifier dans les propriétés du point d’accès, définissez un nom simple (ex: ClassMesh-Salle204), un mot de passe court, et sélectionnez Bande réseau : 5 GHz.',
-        tip: 'Si l’option 5 GHz est grisée, votre carte est limitée au 2,4 GHz : ClassMesh active automatiquement le mode P2P renforcé.',
+          'Si votre carte Wi-Fi bloque le Wi-Fi Direct, ouvrez Paramètres → Réseau et Internet → Point d’accès sans fil mobile, choisissez Bande réseau : 5 GHz si disponible et activez le partage.',
       },
       {
         title: 'Autoriser le port 3000 dans le pare-feu Windows',
         detail:
-          'Lors de la première fenêtre Sécurité Windows, cochez Réseaux privés et autorisez Node.js / ClassMesh P2P. Affichez ensuite le QR Code au vidéoprojecteur.',
+          'Lors de la première alerte Sécurité Windows, cochez Réseaux privés et autorisez Node.js / ClassMesh P2P. L’adresse 192.168.137.1:3000 est alors accessible à toute la salle.',
       },
     ],
   },
   macos: {
     label: 'macOS',
-    subtitle: 'Partage réseau local via Wi-Fi ou création de réseau dédié',
+    subtitle: 'Partage Wi-Fi 100 % hors-ligne sans box via Pont Thunderbolt → Wi-Fi (192.168.2.1)',
     capacity: '15–20 appareils en 5 GHz',
     steps: [
       {
-        title: 'Activer le partage Wi-Fi dans Réglages Système',
+        title: 'Partager « Pont Thunderbolt » vers « Wi-Fi » (sans box ni câble)',
         detail:
-          'Ouvrez Réglages Système → Général → Partage → Partage Internet. Choisissez une interface source (Ethernet ou adaptateur USB) et partagez vers Wi-Fi.',
+          'Ouvrez Réglages Système → Général → Partage → Partage Internet (bouton ⓘ). Choisissez « Partager votre connexion depuis : Pont Thunderbolt » (ou Ethernet USB, même sans câble branché) et cochez « Aux appareils utilisant : Wi-Fi ».',
+        tip: 'Astuce hors-ligne : aucun câble ni connexion internet n’est nécessaire, macOS crée un vrai réseau Wi-Fi local (bridge100 · 192.168.2.1).',
       },
       {
-        title: 'Configurer un canal 5 GHz (canal 36 ou 44)',
+        title: 'Nommer le réseau et choisir un canal 5 GHz',
         detail:
-          'Cliquez sur Options Wi-Fi, nommez le réseau ClassMesh-Salle, choisissez un canal 5 GHz (36, 40, 44 ou 48) pour éviter la saturation des canaux 2,4 GHz de l’établissement.',
+          'Cliquez sur Options Wi-Fi…, nommez le réseau ClassMesh-Hub, choisissez Sécurité WPA2/WPA3 avec un mot de passe simple et un canal 5 GHz (36, 40, 44 ou 48), puis activez Partage Internet.',
       },
       {
-        title: 'Vérifier l’adresse IP locale du Hub',
+        title: 'Récupérer automatiquement l’adresse 192.168.2.1',
         detail:
-          'Actualisez le diagnostic ClassMesh : votre adresse 192.168.2.1 ou 192.168.x.x est immédiatement encodée dans le QR Code pour les élèves.',
+          'ClassMesh détecte automatiquement bridge100 (192.168.2.1) en quelques secondes et met à jour le QR Code pour que les élèves accèdent directement aux fichiers.',
       },
     ],
   },

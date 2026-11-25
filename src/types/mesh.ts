@@ -123,11 +123,13 @@ export type HotspotStatusCode =
 
 export interface HotspotShareState {
   status: HotspotStatusCode;
+  mode: 'wifi_direct_ap' | 'os_hotspot' | 'lan_existing' | 'manual_required';
   ssid: string | null;
   password: string | null;
   bandHint: string;
   message: string;
   canAutoToggle: boolean;
+  canOpenOsSettings: boolean;
   startedByApp: boolean;
   wifiQrDataUrl: string | null;
   platform: string;

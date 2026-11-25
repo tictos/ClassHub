@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import { promisify } from 'node:util';
 import QRCode from 'qrcode';
@@ -30,18 +30,78 @@ export function buildWifiQrPayload(ssid: string, password: string): string {
 export function classifyHotspotCapability(
   platform: string,
   hasWifiInterface: boolean
-): { canAutoToggle: boolean; fallbackStatus: 'lan_ready' | 'manual_os_required' } {
-  if (platform === 'win32' || (platform === 'linux' && hasWifiInterface)) {
-    return { canAutoToggle: true, fallbackStatus: 'lan_ready' };
+): {
+  canAutoToggle: boolean;
+  canOpenOsSettings: boolean;
+  fallbackStatus: 'lan_ready' | 'manual_os_required';
+} {
+  if (platform === 'win32') {
+    return { canAutoToggle: true, canOpenOsSettings: true, fallbackStatus: 'manual_os_required' };
+  }
+  if (platform === 'linux' && hasWifiInterface) {
+    return { canAutoToggle: true, canOpenOsSettings: true, fallbackStatus: 'lan_ready' };
   }
   if (platform === 'darwin') {
-    return { canAutoToggle: false, fallbackStatus: 'manual_os_required' };
+    return { canAutoToggle: false, canOpenOsSettings: true, fallbackStatus: 'manual_os_required' };
   }
-  return { canAutoToggle: false, fallbackStatus: 'lan_ready' };
+  return { canAutoToggle: false, canOpenOsSettings: false, fallbackStatus: 'lan_ready' };
 }
 
-// Static, non-interpolated PowerShell script to inspect/start Windows 10/11 Mobile Hotspot
-const WINDOWS_HOTSPOT_START_SCRIPT = `
+/**
+ * Detects whether macOS Internet Sharing (`bridge100`, 192.168.2.x) is already active,
+ * which works 100% offline without a Wi-Fi box when sharing Thunderbolt Bridge -> Wi-Fi.
+ */
+export function detectActiveMacHotspot(diagnostic: NetworkDiagnosticSummary): string | null {
+  if (diagnostic.platform !== 'darwin') return null;
+  const bridge = diagnostic.interfaces.find(
+    (iface) => iface.name.toLowerCase() === 'bridge100' || iface.address.startsWith('192.168.2.')
+  );
+  return bridge ? bridge.address : null;
+}
+
+/**
+ * Static, non-interpolated PowerShell script that creates a 100% OFFLINE standalone
+ * Wi-Fi Access Point on Windows 10/11 using WinRT WiFiDirectAdvertisementPublisher
+ * (Legacy AP mode — works WITHOUT any Wi-Fi box, Ethernet cable, internet, or admin rights!).
+ * Stays alive until terminated by HotspotManager.stopAppHotspot().
+ */
+const WINDOWS_WIFI_DIRECT_AP_SCRIPT = `
+$ErrorActionPreference = 'Stop'
+[Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher,Windows.Devices.WiFiDirect,ContentType=WindowsRuntime] | Out-Null
+[Windows.Security.Credentials.PasswordCredential,Windows.Security.Credentials,ContentType=WindowsRuntime] | Out-Null
+$pub = New-Object Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher
+$pub.Advertisement.IsAutonomousGroupOwnerEnabled = $true
+$pub.Advertisement.ListenStateDiscoverability = [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementListenStateDiscoverability]::Normal
+$pub.Advertisement.LegacySettings.IsEnabled = $true
+$rng = New-Object System.Random
+$pass = -join ((48..57) + (65..72) + (74..78) + (80..90) | Get-Random -Count 8 | ForEach-Object {[char]$_})
+$pub.Advertisement.LegacySettings.Ssid = 'DIRECT-CM-ClassMesh'
+$cred = New-Object Windows.Security.Credentials.PasswordCredential
+$cred.Password = $pass
+$pub.Advertisement.LegacySettings.Passphrase = $cred
+$pub.Start()
+$deadline = (Get-Date).AddSeconds(6)
+while ($pub.Status.ToString() -ne 'Started' -and (Get-Date) -lt $deadline) {
+  Start-Sleep -Milliseconds 150
+}
+if ($pub.Status.ToString() -eq 'Started') {
+  $out = @{
+    ok = $true
+    ssid = $pub.Advertisement.LegacySettings.Ssid
+    passphrase = $pub.Advertisement.LegacySettings.Passphrase.Password
+  } | ConvertTo-Json -Compress
+  [Console]::Out.WriteLine($out)
+  [Console]::Out.Flush()
+  while ($true) { Start-Sleep -Seconds 5 }
+} else {
+  [Console]::Out.WriteLine('{"ok":false,"reason":"start_failed"}')
+  [Console]::Out.Flush()
+  exit 1
+}
+`.trim();
+
+// Fallback Windows Mobile Hotspot script (when a connection profile exists)
+const WINDOWS_TETHERING_START_SCRIPT = `
 $ErrorActionPreference = 'Stop'
 [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime] | Out-Null
 [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime] | Out-Null
@@ -83,20 +143,28 @@ async function generateWifiQrDataUrl(ssid: string, password: string): Promise<st
   });
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export class HotspotManager {
   private currentState: HotspotShareState | null = null;
   private activeLinuxConName: string | null = null;
+  private activeWinApProcess: ChildProcess | null = null;
 
   getState(): HotspotShareState | null {
     return this.currentState;
   }
 
   /**
-   * Called automatically when the Host launches the Hub.
-   * 1. The Express/Socket.io server is already listening on 0.0.0.0 (all local LAN/Wi-Fi interfaces).
-   * 2. On Windows/Linux desktops with a local Wi-Fi adapter, attempts to activate the OS Hotspot
-   *    using strictly hardcoded commands (zero user input passed to shell).
-   * 3. On macOS or headless/cloud environments, honestly reports active LAN sharing + manual hotspot instructions.
+   * Called automatically when the Host launches the Hub (or clicks "Créer réseau Wi-Fi").
+   * Goal: Create a standalone 100% OFFLINE Wi-Fi network directly from the Host PC's Wi-Fi card
+   * WITHOUT requiring a Wi-Fi box or internet connection!
+   * - Windows 10/11: Spawns WinRT WiFiDirectAdvertisementPublisher (Legacy WPA2 AP, works 100% offline!),
+   *   falling back to Mobile Hotspot if needed.
+   * - Linux: Creates a standalone NetworkManager Hotspot (`nmcli device wifi hotspot`), works 100% offline!
+   * - macOS: Auto-detects active offline `bridge100` (192.168.2.1), or offers 1-click System Settings launch
+   *   with the 2-click Thunderbolt Bridge -> Wi-Fi offline hotspot guide (since Apple SIP blocks silent AP creation).
    */
   async autoShareOnHostStart(diagnostic: NetworkDiagnosticSummary): Promise<HotspotShareState> {
     const platform = process.platform;
@@ -106,27 +174,65 @@ export class HotspotManager {
       : 'Bande rapide détectée (5 GHz / LAN)';
 
     if (platform === 'win32') {
-      const winState = await this.tryStartWindowsHotspot(bandHint, now);
-      if (winState) {
-        this.currentState = winState;
-        return winState;
+      // Reuse existing active Windows SoftAP if already running
+      if (this.activeWinApProcess && !this.activeWinApProcess.killed && this.currentState?.status === 'hotspot_active') {
+        return this.currentState;
+      }
+
+      const wifiDirectState = await this.tryStartWindowsWifiDirectAp(bandHint, now);
+      if (wifiDirectState) {
+        this.currentState = wifiDirectState;
+        await sleep(1200); // Allow Windows DHCP to assign 192.168.137.1 to the new virtual AP adapter
+        return wifiDirectState;
+      }
+
+      const tetheringState = await this.tryStartWindowsTethering(bandHint, now);
+      if (tetheringState) {
+        this.currentState = tetheringState;
+        if (tetheringState.status === 'hotspot_active') {
+          await sleep(1000);
+        }
+        return tetheringState;
       }
     } else if (platform === 'linux') {
       const linuxState = await this.tryStartLinuxNmcliHotspot(bandHint, now);
       if (linuxState) {
         this.currentState = linuxState;
+        await sleep(1200); // Allow NetworkManager to assign 10.42.0.1
         return linuxState;
       }
     } else if (platform === 'darwin') {
+      const macBridgeIp = detectActiveMacHotspot(diagnostic);
+      if (macBridgeIp) {
+        const activeMac: HotspotShareState = {
+          status: 'hotspot_active',
+          mode: 'os_hotspot',
+          ssid: this.currentState?.ssid ?? 'Partage Wi-Fi macOS',
+          password: this.currentState?.password ?? null,
+          bandHint: 'Point d’accès local macOS (bridge100)',
+          message: `Réseau Wi-Fi local macOS détecté (${macBridgeIp}) — fonctionne 100 % hors-ligne sans box Wi-Fi ! Les étudiants peuvent se connecter directement à votre Mac.`,
+          canAutoToggle: false,
+          canOpenOsSettings: true,
+          startedByApp: false,
+          wifiQrDataUrl: this.currentState?.wifiQrDataUrl ?? null,
+          platform,
+          updatedAt: now,
+        };
+        this.currentState = activeMac;
+        return activeMac;
+      }
+
       const macState: HotspotShareState = {
-        status: 'manual_os_required',
+        status: diagnostic.hasReachableLan ? 'lan_ready' : 'manual_os_required',
+        mode: diagnostic.hasReachableLan ? 'lan_existing' : 'manual_required',
         ssid: null,
         password: null,
         bandHint,
         message: diagnostic.hasReachableLan
-          ? `Hub accessible sur le réseau local (${diagnostic.hubUrl}). Sur macOS, utilisez ce Wi-Fi commun ou activez le Partage Internet dans Réglages Système.`
-          : 'Aucun réseau Wi-Fi actif détecté sur ce Mac (127.0.0.1 uniquement). Connectez ce Mac et les élèves à un même Wi-Fi / Point d’accès de téléphone (même sans internet), puis actualisez le réseau.',
+          ? `Hub accessible sur le réseau local (${diagnostic.hubUrl}). Pour créer un Wi-Fi autonome depuis ce Mac sans box, cliquez sur « Ouvrir Partage macOS » → Partage Internet → depuis Pont Thunderbolt vers Wi-Fi.`
+          : 'Sur macOS, Apple impose une validation dans Réglages Système pour diffuser un Wi-Fi sans box. Cliquez sur « Ouvrir Partage macOS » → Partage Internet → partager « Pont Thunderbolt » vers « Wi-Fi » (aucun câble ni internet requis !).',
         canAutoToggle: false,
+        canOpenOsSettings: true,
         startedByApp: false,
         wifiQrDataUrl: null,
         platform,
@@ -138,15 +244,15 @@ export class HotspotManager {
 
     const lanReady: HotspotShareState = {
       status: diagnostic.hasReachableLan ? 'lan_ready' : 'manual_os_required',
+      mode: diagnostic.hasReachableLan ? 'lan_existing' : 'manual_required',
       ssid: null,
       password: null,
       bandHint,
       message: diagnostic.hasReachableLan
         ? `Hub partagé automatiquement sur tout le réseau local (${diagnostic.hubUrl}). Tous les appareils connectés au même Wi-Fi ou routeur peuvent y accéder directement.`
-        : 'Serveur prêt sur le port ' +
-          diagnostic.port +
-          ', mais aucune interface Wi-Fi / LAN active n’est détectée (127.0.0.1). Connectez ce PC à un point d’accès (même hors-ligne) ou un routeur local, puis cliquez sur Actualiser le réseau.',
-      canAutoToggle: false,
+        : `Serveur prêt sur localhost:${diagnostic.port}, mais aucune carte Wi-Fi autonome n’a pu être démarrée sur cette machine. Activez un point d’accès (PC ou smartphone hors-ligne) puis cliquez sur Actualiser l’IP.`,
+      canAutoToggle: platform === 'win32',
+      canOpenOsSettings: platform === 'win32',
       startedByApp: false,
       wifiQrDataUrl: null,
       platform,
@@ -156,14 +262,114 @@ export class HotspotManager {
     return lanReady;
   }
 
-  private async tryStartWindowsHotspot(
+  /**
+   * Starts a 100% offline Windows Wi-Fi Direct Legacy Access Point (no router, no internet, no admin).
+   */
+  private tryStartWindowsWifiDirectAp(
+    bandHint: string,
+    now: string
+  ): Promise<HotspotShareState | null> {
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (val: HotspotShareState | null) => {
+        if (!settled) {
+          settled = true;
+          resolve(val);
+        }
+      };
+
+      try {
+        const child = spawn(
+          'powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_WIFI_DIRECT_AP_SCRIPT],
+          { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
+        );
+
+        let buffer = '';
+        const timer = setTimeout(() => {
+          try {
+            child.kill();
+          } catch {
+            // ignore
+          }
+          finish(null);
+        }, 7500);
+
+        child.stdout?.on('data', (chunk: Buffer) => {
+          buffer += chunk.toString('utf8');
+          const newlineIdx = buffer.indexOf('\n');
+          if (newlineIdx === -1) return;
+
+          const firstLine = buffer.slice(0, newlineIdx).trim();
+          clearTimeout(timer);
+          try {
+            const parsed = JSON.parse(firstLine) as {
+              ok?: boolean;
+              ssid?: string;
+              passphrase?: string;
+            };
+            if (parsed.ok && parsed.ssid) {
+              const ssid = String(parsed.ssid).slice(0, 32);
+              const password =
+                typeof parsed.passphrase === 'string' ? parsed.passphrase.slice(0, 63) : '';
+              this.activeWinApProcess = child;
+              child.on('exit', () => {
+                if (this.activeWinApProcess === child) {
+                  this.activeWinApProcess = null;
+                }
+              });
+              void generateWifiQrDataUrl(ssid, password).then((wifiQrDataUrl) => {
+                finish({
+                  status: 'hotspot_active',
+                  mode: 'wifi_direct_ap',
+                  ssid,
+                  password: password || null,
+                  bandHint,
+                  message: `Réseau Wi-Fi autonome créé sans box ni internet (« ${ssid} »). Les étudiants peuvent s’y connecter directement puis scanner le QR Code du Hub.`,
+                  canAutoToggle: true,
+                  canOpenOsSettings: true,
+                  startedByApp: true,
+                  wifiQrDataUrl,
+                  platform: 'win32',
+                  updatedAt: now,
+                });
+              });
+              return;
+            }
+          } catch {
+            // Fall through to cleanup
+          }
+          try {
+            child.kill();
+          } catch {
+            // ignore
+          }
+          finish(null);
+        });
+
+        child.on('error', () => {
+          clearTimeout(timer);
+          finish(null);
+        });
+
+        child.on('exit', () => {
+          clearTimeout(timer);
+          finish(null);
+        });
+      } catch {
+        finish(null);
+      }
+    });
+  }
+
+  private async tryStartWindowsTethering(
     bandHint: string,
     now: string
   ): Promise<HotspotShareState | null> {
     try {
       const { stdout } = await execFileAsync(
         'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_HOTSPOT_START_SCRIPT],
+        ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_TETHERING_START_SCRIPT],
         { timeout: 6000, windowsHide: true }
       );
       const parsed = JSON.parse(stdout.trim()) as {
@@ -177,30 +383,20 @@ export class HotspotManager {
         const wifiQrDataUrl = await generateWifiQrDataUrl(ssid, password);
         return {
           status: 'hotspot_active',
+          mode: 'os_hotspot',
           ssid,
           password: password || null,
           bandHint,
           message: `Point d’accès Windows activé automatiquement (« ${ssid} »). Les étudiants peuvent rejoindre ce Wi-Fi puis ouvrir le Hub.`,
           canAutoToggle: true,
+          canOpenOsSettings: true,
           startedByApp: true,
           wifiQrDataUrl,
           platform: 'win32',
           updatedAt: now,
         };
       }
-      return {
-        status: 'manual_os_required',
-        ssid: null,
-        password: null,
-        bandHint,
-        message:
-          'Hub partagé sur le réseau local (0.0.0.0). Windows n’a pas pu démarrer le Point d’accès mobile automatiquement : activez-le dans Paramètres → Point d’accès sans fil mobile ou utilisez le Wi-Fi de la salle.',
-        canAutoToggle: true,
-        startedByApp: false,
-        wifiQrDataUrl: null,
-        platform: 'win32',
-        updatedAt: now,
-      };
+      return null;
     } catch {
       return null;
     }
@@ -222,7 +418,6 @@ export class HotspotManager {
         .find((line) => line.includes(':wifi:'));
 
       if (!wifiLine) {
-        // Headless server / container / Ethernet-only Linux machine: no Wi-Fi radio to turn into AP
         return null;
       }
 
@@ -232,7 +427,7 @@ export class HotspotManager {
       }
 
       const ssid = 'ClassMesh-Hub';
-      const password = crypto.randomBytes(4).toString('hex'); // 8-char WPA2 passphrase
+      const password = crypto.randomBytes(4).toString('hex');
       const conName = 'ClassMesh-AutoHotspot';
 
       await execFileAsync(
@@ -258,19 +453,69 @@ export class HotspotManager {
 
       return {
         status: 'hotspot_active',
+        mode: 'os_hotspot',
         ssid,
         password,
         bandHint,
-        message: `Hotspot Wi-Fi Linux créé automatiquement (« ${ssid} » sur ${wifiIfname}). Tous les appareils de la salle peuvent s’y connecter.`,
+        message: `Réseau Wi-Fi autonome Linux créé sans box ni internet (« ${ssid} » sur ${wifiIfname}). Tous les appareils de la salle peuvent s’y connecter.`,
         canAutoToggle: true,
+        canOpenOsSettings: true,
         startedByApp: true,
         wifiQrDataUrl,
         platform: 'linux',
         updatedAt: now,
       };
     } catch {
-      // nmcli not installed, no Wi-Fi radio, or insufficient NetworkManager permissions -> fall back cleanly to LAN ready
       return null;
+    }
+  }
+
+  /**
+   * Opens the native OS Hotspot / Sharing settings panel directly on the Host PC
+   * using strictly hardcoded OS commands (zero user input).
+   */
+  async openOsHotspotSettings(): Promise<{ ok: boolean; message: string }> {
+    const platform = process.platform;
+    try {
+      if (platform === 'darwin') {
+        await execFileAsync(
+          'open',
+          ['x-apple.systempreferences:com.apple.Sharing-Settings.extension'],
+          { timeout: 3000 }
+        );
+        return {
+          ok: true,
+          message:
+            'Réglages Partage macOS ouverts : activez Partage Internet depuis « Pont Thunderbolt » vers « Wi-Fi » (sans box ni internet).',
+        };
+      }
+      if (platform === 'win32') {
+        await execFileAsync('cmd.exe', ['/c', 'start', '', 'ms-settings:network-mobilehotspot'], {
+          timeout: 3000,
+          windowsHide: true,
+        });
+        return {
+          ok: true,
+          message: 'Paramètres Point d’accès sans fil Windows ouverts.',
+        };
+      }
+      if (platform === 'linux') {
+        await execFileAsync('gnome-control-center', ['wifi'], { timeout: 3000 });
+        return {
+          ok: true,
+          message: 'Paramètres Wi-Fi Linux ouverts.',
+        };
+      }
+      return {
+        ok: false,
+        message: 'Ouverture automatique des réglages système indisponible sur cet environnement.',
+      };
+    } catch {
+      return {
+        ok: false,
+        message:
+          'Impossible d’ouvrir automatiquement les réglages système depuis cet environnement (exécutez l’app directement sur votre ordinateur local).',
+      };
     }
   }
 
@@ -285,6 +530,7 @@ export class HotspotManager {
     const prev = this.currentState;
     const next: HotspotShareState = {
       status: cleanSsid ? 'hotspot_active' : (prev?.status ?? 'lan_ready'),
+      mode: prev?.mode ?? 'os_hotspot',
       ssid: cleanSsid || null,
       password: cleanPass || null,
       bandHint: prev?.bandHint ?? 'Réseau local',
@@ -292,6 +538,7 @@ export class HotspotManager {
         ? `QR Code Wi-Fi prêt pour « ${cleanSsid} ». Les étudiants peuvent scanner le Wi-Fi puis accéder au Hub sans saisir de mot de passe.`
         : (prev?.message ?? 'Hub partagé automatiquement sur le réseau local.'),
       canAutoToggle: prev?.canAutoToggle ?? false,
+      canOpenOsSettings: prev?.canOpenOsSettings ?? (process.platform === 'darwin' || process.platform === 'win32'),
       startedByApp: prev?.startedByApp ?? false,
       wifiQrDataUrl,
       platform: process.platform,
@@ -302,9 +549,20 @@ export class HotspotManager {
   }
 
   /**
-   * Tears down any Linux Hotspot specifically started by ClassMesh when the Host releases the Hub.
+   * Tears down any Windows SoftAP process or Linux Hotspot started by ClassMesh when the Host releases the Hub.
    */
   async stopAppHotspot(): Promise<void> {
+    const winChild = this.activeWinApProcess;
+    this.activeWinApProcess = null;
+
+    if (winChild && !winChild.killed) {
+      try {
+        winChild.kill();
+      } catch {
+        // Ignore already exited child
+      }
+    }
+
     const conName = this.activeLinuxConName;
     this.activeLinuxConName = null;
     this.currentState = null;

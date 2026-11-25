@@ -447,6 +447,20 @@ export default function App() {
     return () => clearInterval(timer);
   }, [session?.role, diagnostic?.hasReachableLan, handleRefreshNetwork]);
 
+  const handleOpenOsHotspotSettings = async (): Promise<string | null> => {
+    if (!session) return null;
+    try {
+      const res = await fetch('/api/host/hotspot/open-os-settings', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${session.token}` },
+      });
+      const data = await res.json();
+      return typeof data?.message === 'string' ? data.message : null;
+    } catch {
+      return null;
+    }
+  };
+
   const handleGenerateWifiQr = async (ssid: string, password: string) => {
     if (!session) return;
     const res = await fetch('/api/host/hotspot/wifi-qr', {
@@ -614,6 +628,7 @@ export default function App() {
             onToggleOpenAccess={handleToggleOpenAccess}
             onRefreshHotspot={handleRefreshHotspot}
             onRefreshNetwork={handleRefreshNetwork}
+            onOpenOsHotspotSettings={handleOpenOsHotspotSettings}
             onGenerateWifiQr={handleGenerateWifiQr}
             onPurgeSession={handlePurgeSession}
             onFileUploaded={handleFileUploaded}
