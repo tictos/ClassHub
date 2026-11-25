@@ -2,58 +2,78 @@ import React, { useState } from 'react';
 import {
   Check,
   Copy,
+  Globe,
   HardDrive,
+  Lock,
   Maximize2,
+  QrCode,
+  Radio,
   RefreshCw,
-  RotateCcw,
   Trash2,
   Wifi,
   X,
 } from 'lucide-react';
 import type {
+  HotspotShareState,
   NetworkDiagnosticSummary,
   SessionInfo,
   SharedFileMeta,
   SwarmTelemetry,
 } from '../types/mesh.ts';
 import { formatBytes, formatPinDisplay } from '../utils/formatters.ts';
-import { getOSLabel } from '../utils/osDetect.ts';
+import { getCategoryLabel, getOSLabel } from '../utils/osDetect.ts';
 import { HotspotAssistant } from './HotspotAssistant.tsx';
+import { ResourceUploader } from './ResourceUploader.tsx';
 import { SwarmVisualizer } from './SwarmVisualizer.tsx';
 
-export type HostTabId = 'overview' | 'swarm' | 'hotspot';
+export type HostTabId = 'overview' | 'files' | 'swarm' | 'hotspot';
 
 interface HostDashboardProps {
   session: SessionInfo;
   joinUrl: string;
+  openAccess: boolean;
   diagnostic: NetworkDiagnosticSummary | null;
+  hotspot: HotspotShareState | null;
   files: SharedFileMeta[];
   telemetry: SwarmTelemetry;
   activeTab: HostTabId;
   onChangeTab: (tab: HostTabId) => void;
   onRegeneratePins: () => Promise<void>;
+  onToggleOpenAccess: (enabled: boolean) => Promise<void>;
+  onRefreshHotspot: () => Promise<void>;
+  onGenerateWifiQr: (ssid: string, password: string) => Promise<void>;
   onPurgeSession: () => Promise<void>;
-  onRestoreDemoPack: () => Promise<void>;
+  onFileUploaded: (file: SharedFileMeta) => void;
+  onDeleteFile: (fileId: string) => Promise<void>;
   isDark: boolean;
 }
 
 export const HostDashboard: React.FC<HostDashboardProps> = ({
   session,
   joinUrl,
+  openAccess,
   diagnostic,
+  hotspot,
   files,
   telemetry,
   activeTab,
   onChangeTab,
   onRegeneratePins,
+  onToggleOpenAccess,
+  onRefreshHotspot,
+  onGenerateWifiQr,
   onPurgeSession,
-  onRestoreDemoPack,
+  onFileUploaded,
+  onDeleteFile,
   isDark,
 }) => {
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const [projectorModal, setProjectorModal] = useState(false);
   const [confirmPurge, setConfirmPurge] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [showWifiQrForm, setShowWifiQrForm] = useState(false);
+  const [wifiSsid, setWifiSsid] = useState(hotspot?.ssid || '');
+  const [wifiPassword, setWifiPassword] = useState(hotspot?.password || '');
 
   const copyValue = async (key: string, value: string) => {
     try {
@@ -84,10 +104,31 @@ export const HostDashboard: React.FC<HostDashboardProps> = ({
     }
   };
 
-  const handleRestoreDemo = async () => {
-    setBusyAction('demo');
+  const handleToggleAccessMode = async () => {
+    setBusyAction('access');
     try {
-      await onRestoreDemoPack();
+      await onToggleOpenAccess(!openAccess);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleHotspotRetry = async () => {
+    setBusyAction('hotspot');
+    try {
+      await onRefreshHotspot();
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleWifiQrSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!wifiSsid.trim()) return;
+    setBusyAction('wifiqr');
+    try {
+      await onGenerateWifiQr(wifiSsid.trim(), wifiPassword);
+      setShowWifiQrForm(false);
     } finally {
       setBusyAction(null);
     }
@@ -98,10 +139,249 @@ export const HostDashboard: React.FC<HostDashboardProps> = ({
     Math.round((telemetry.diskUsedBytes / Math.max(1, telemetry.diskLimitBytes)) * 100)
   );
 
+  const renderPublishedFilesTable = () => (
+    <section
+      aria-labelledby="host-shared-files-heading"
+      className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4 border-b border-slate-200 dark:border-slate-800">
+        <div>
+          <h2
+            id="host-shared-files-heading"
+            className="text-base font-bold text-slate-950 dark:text-white"
+          >
+            Fichiers visibles sur le réseau ({files.length})
+          </h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Les étudiants connectés ne voient et ne téléchargent strictement que les fichiers listés ci-dessous.
+          </p>
+        </div>
+      </div>
+
+      {files.length === 0 ? (
+        <div className="p-8 text-center text-sm text-slate-500 dark:text-slate-400">
+          Aucun fichier publié pour l’instant. Déposez un fichier depuis votre ordinateur ci-dessus pour le rendre visible à la classe.
+        </div>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-sm">
+            <thead>
+              <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-xs font-semibold text-slate-600 dark:text-slate-400">
+                <th className="px-6 py-3">Fichier</th>
+                <th className="px-6 py-3">OS cible</th>
+                <th className="px-6 py-3 text-right">Taille</th>
+                <th className="px-6 py-3 text-right">Découpage P2P</th>
+                <th className="px-6 py-3 text-right">Téléchargements</th>
+                <th className="px-6 py-3 text-right">Action</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+              {files.map((file) => (
+                <tr
+                  key={file.id}
+                  className="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
+                >
+                  <td className="px-6 py-3.5">
+                    <div className="font-semibold text-slate-950 dark:text-white">
+                      {file.name}
+                    </div>
+                    <div className="text-xs text-slate-500 dark:text-slate-400">
+                      {getCategoryLabel(file.category)} · Publié par {file.uploadedBy}
+                    </div>
+                  </td>
+                  <td className="px-6 py-3.5 text-slate-700 dark:text-slate-300">
+                    {getOSLabel(file.targetOs)}
+                  </td>
+                  <td className="px-6 py-3.5 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                    {formatBytes(file.size)}
+                  </td>
+                  <td className="px-6 py-3.5 text-right font-mono text-xs tabular-nums text-slate-600 dark:text-slate-400">
+                    {file.isChunkedP2P
+                      ? `${file.totalChunks} chunks (${formatBytes(file.chunkSize)})`
+                      : 'Flux direct HTTP'}
+                  </td>
+                  <td className="px-6 py-3.5 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                    {file.downloadsCount}
+                  </td>
+                  <td className="px-6 py-3.5 text-right">
+                    <button
+                      type="button"
+                      onClick={() => void onDeleteFile(file.id)}
+                      aria-label={`Retirer '${file.name}' du réseau`}
+                      className="inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      Retirer
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+
   return (
     <main className="mx-auto max-w-7xl px-4 sm:px-6 py-8 space-y-8">
       {activeTab === 'overview' && (
         <>
+          {/* Automatic Network Sharing & Access Control Banner */}
+          <section
+            aria-labelledby="auto-share-heading"
+            data-testid="host-auto-share-banner"
+            className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5"
+          >
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              <div className="flex items-start gap-3.5">
+                <div
+                  className={`mt-0.5 rounded-lg p-2.5 shrink-0 ${
+                    openAccess
+                      ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-400'
+                      : 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-400'
+                  }`}
+                >
+                  {openAccess ? (
+                    <Radio className="w-5 h-5" aria-hidden="true" />
+                  ) : (
+                    <Lock className="w-5 h-5" aria-hidden="true" />
+                  )}
+                </div>
+
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2
+                      id="auto-share-heading"
+                      className="text-base font-bold text-slate-950 dark:text-white"
+                    >
+                      {openAccess
+                        ? 'Partage réseau actif — Accès libre sans PIN'
+                        : 'Partage réseau actif — Protégé par PIN Classe'}
+                    </h2>
+                    <span
+                      className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-semibold ${
+                        hotspot?.status === 'hotspot_active'
+                          ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-300'
+                          : 'bg-blue-100 dark:bg-blue-950 text-blue-800 dark:text-blue-300'
+                      }`}
+                    >
+                      <Globe className="w-3 h-3" aria-hidden="true" />
+                      {hotspot?.status === 'hotspot_active'
+                        ? `Hotspot Wi-Fi : ${hotspot.ssid}`
+                        : hotspot?.status === 'manual_os_required'
+                          ? 'LAN 0.0.0.0 · Hotspot OS manuel'
+                          : 'LAN 0.0.0.0 partagé'}
+                    </span>
+                  </div>
+
+                  <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300 max-w-3xl">
+                    {hotspot?.message ||
+                      'Le Hub est automatiquement accessible sur tout le réseau local. Les appareils connectés ne voient uniquement les fichiers publiés ci-dessous.'}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void handleToggleAccessMode()}
+                  disabled={busyAction === 'access'}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60 ${
+                    openAccess
+                      ? 'border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-950/70 text-amber-900 dark:text-amber-200'
+                      : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                  }`}
+                >
+                  {openAccess ? (
+                    <>
+                      <Lock className="w-3.5 h-3.5" aria-hidden="true" />
+                      Exiger le PIN Classe
+                    </>
+                  ) : (
+                    <>
+                      <Radio className="w-3.5 h-3.5" aria-hidden="true" />
+                      Ouvrir l’accès sans PIN
+                    </>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowWifiQrForm((prev) => !prev)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 hover:bg-slate-100 dark:hover:bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-200 transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <QrCode className="w-3.5 h-3.5" aria-hidden="true" />
+                  {hotspot?.wifiQrDataUrl ? 'Modifier QR Wi-Fi' : 'QR Code Wi-Fi'}
+                </button>
+
+                {hotspot?.canAutoToggle && (
+                  <button
+                    type="button"
+                    onClick={() => void handleHotspotRetry()}
+                    disabled={busyAction === 'hotspot'}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 hover:bg-slate-100 dark:hover:bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-200 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${busyAction === 'hotspot' ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                    Relancer Hotspot
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {showWifiQrForm && (
+              <form
+                onSubmit={handleWifiQrSubmit}
+                className="mt-4 pt-4 border-t border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-end gap-3"
+              >
+                <div className="flex-1">
+                  <label
+                    htmlFor="wifi-ssid-input"
+                    className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    Nom du Wi-Fi / Hotspot (SSID)
+                  </label>
+                  <input
+                    id="wifi-ssid-input"
+                    type="text"
+                    value={wifiSsid}
+                    onChange={(e) => setWifiSsid(e.target.value)}
+                    maxLength={32}
+                    placeholder="Ex. ClassMesh-Salle204"
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-slate-950 dark:text-white focus:border-blue-600 focus:outline-none"
+                  />
+                </div>
+                <div className="flex-1">
+                  <label
+                    htmlFor="wifi-pass-input"
+                    className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    Mot de passe Wi-Fi (facultatif si ouvert)
+                  </label>
+                  <input
+                    id="wifi-pass-input"
+                    type="text"
+                    value={wifiPassword}
+                    onChange={(e) => setWifiPassword(e.target.value)}
+                    maxLength={63}
+                    placeholder="Mot de passe du point d’accès"
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-slate-950 dark:text-white focus:border-blue-600 focus:outline-none"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={busyAction === 'wifiqr' || !wifiSsid.trim()}
+                  className="inline-flex items-center justify-center rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 px-4 py-2 text-xs font-semibold text-white whitespace-nowrap cursor-pointer min-h-[38px]"
+                >
+                  Générer le QR Wi-Fi
+                </button>
+              </form>
+            )}
+          </section>
+
           {/* Primary Host Connection & QR Block (Projector-Ready) */}
           <section
             aria-labelledby="host-hub-heading"
@@ -154,7 +434,7 @@ export const HostDashboard: React.FC<HostDashboardProps> = ({
                 <div className="sm:pr-6">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
-                      PIN Classe (Étudiants)
+                      {openAccess ? 'PIN Classe (facultatif — accès libre)' : 'PIN Classe (Étudiants)'}
                     </span>
                     <button
                       type="button"
@@ -182,7 +462,9 @@ export const HostDashboard: React.FC<HostDashboardProps> = ({
                     {session.classPin ? formatPinDisplay(session.classPin) : '------'}
                   </div>
                   <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
-                    Téléchargement hybride P2P + dépôt de devoirs
+                    {openAccess
+                      ? 'Accès ouvert actif : les élèves accèdent en 1 clic ou via le QR Code.'
+                      : 'Requis pour le téléchargement P2P et le dépôt de devoirs.'}
                   </p>
                 </div>
 
@@ -217,13 +499,13 @@ export const HostDashboard: React.FC<HostDashboardProps> = ({
                     {session.teacherPin ? formatPinDisplay(session.teacherPin) : '------'}
                   </div>
                   <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
-                    Upload de supports/logiciels + gestion des devoirs
+                    Toujours requis pour publier des fichiers à distance
                   </p>
                 </div>
               </div>
             </div>
 
-            {/* Right: Dynamic QR Code */}
+            {/* Right: Dynamic QR Code (+ optional Wi-Fi QR) */}
             <div className="lg:col-span-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 flex flex-col items-center justify-center text-center">
               {session.qrDataUrl ? (
                 <div className="rounded-xl bg-white p-3 border border-slate-200">
@@ -239,13 +521,48 @@ export const HostDashboard: React.FC<HostDashboardProps> = ({
                 </div>
               )}
               <p className="mt-3 text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Scan direct Étudiant (PIN pré-rempli)
+                {openAccess
+                  ? 'Scan direct — Accès instantané sans PIN'
+                  : 'Scan direct Étudiant (PIN pré-rempli)'}
               </p>
               <p className="mt-1 text-xs font-mono text-slate-500 dark:text-slate-400 break-all">
-                {diagnostic?.hubUrl || joinUrl}
+                {joinUrl || diagnostic?.hubUrl}
               </p>
+              {hotspot?.wifiQrDataUrl && hotspot.ssid && (
+                <div className="mt-3 pt-3 border-t border-slate-200 dark:border-slate-800 w-full flex items-center justify-center gap-3 text-left">
+                  <img
+                    src={hotspot.wifiQrDataUrl}
+                    alt={`QR Code Wi-Fi ${hotspot.ssid}`}
+                    className="w-16 h-16 rounded-lg border border-slate-200 bg-white p-1 shrink-0"
+                  />
+                  <div className="min-w-0 text-xs">
+                    <div className="font-semibold text-slate-900 dark:text-white truncate">
+                      Wi-Fi : {hotspot.ssid}
+                    </div>
+                    {hotspot.password && (
+                      <div className="font-mono text-slate-500 dark:text-slate-400 truncate">
+                        Clé : {hotspot.password}
+                      </div>
+                    )}
+                    <div className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                      Scanner d’abord pour le Wi-Fi
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
           </section>
+
+          {/* Direct Host File Upload (Strict Network Vault Isolation) */}
+          <ResourceUploader
+            token={session.token}
+            inputId="host-overview-file-input"
+            heading="Partager des fichiers depuis votre ordinateur"
+            subtitle="Les étudiants ne voient uniquement les fichiers que vous déposez ici sur le réseau — aucun accès aux autres dossiers de votre PC."
+            onFileUploaded={onFileUploaded}
+          />
+
+          {renderPublishedFilesTable()}
 
           {/* Wi-Fi Hardware Diagnostic Banner */}
           {diagnostic && (
@@ -338,18 +655,6 @@ export const HostDashboard: React.FC<HostDashboardProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-3 shrink-0">
-                {files.length === 0 && (
-                  <button
-                    type="button"
-                    onClick={handleRestoreDemo}
-                    disabled={busyAction === 'demo'}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 hover:bg-slate-100 dark:hover:bg-slate-800 px-4 py-2.5 text-xs font-semibold text-slate-800 dark:text-slate-200 transition-colors cursor-pointer"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-                    Restaurer le pack initial
-                  </button>
-                )}
-
                 {!confirmPurge ? (
                   <button
                     type="button"
@@ -385,6 +690,25 @@ export const HostDashboard: React.FC<HostDashboardProps> = ({
             </div>
           </section>
         </>
+      )}
+
+      {activeTab === 'files' && (
+        <section className="space-y-6">
+          <div>
+            <h1 className="text-2xl font-extrabold text-slate-950 dark:text-white">
+              Fichiers partagés sur le réseau
+            </h1>
+            <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
+              Ajoutez des fichiers depuis votre ordinateur. Ils sont isolés dans un espace temporaire et immédiatement distribués en P2P à la classe.
+            </p>
+          </div>
+          <ResourceUploader
+            token={session.token}
+            inputId="host-tab-file-input"
+            onFileUploaded={onFileUploaded}
+          />
+          {renderPublishedFilesTable()}
+        </section>
       )}
 
       {activeTab === 'swarm' && (
@@ -450,10 +774,18 @@ export const HostDashboard: React.FC<HostDashboardProps> = ({
                 </div>
 
                 <div className="rounded-xl border-2 border-emerald-600 bg-emerald-50 p-5">
-                  <div className="text-sm font-bold text-emerald-900">PIN Classe (Étudiants)</div>
-                  <div className="mt-1 text-5xl sm:text-6xl font-mono font-extrabold tracking-widest text-slate-950 tabular-nums">
-                    {session.classPin ? formatPinDisplay(session.classPin) : '------'}
+                  <div className="text-sm font-bold text-emerald-900">
+                    {openAccess ? 'Accès libre activé (sans PIN)' : 'PIN Classe (Étudiants)'}
                   </div>
+                  {openAccess ? (
+                    <div className="mt-1 text-xl sm:text-2xl font-bold text-slate-950">
+                      Scannez le QR Code ou ouvrez l’adresse pour télécharger directement.
+                    </div>
+                  ) : (
+                    <div className="mt-1 text-5xl sm:text-6xl font-mono font-extrabold tracking-widest text-slate-950 tabular-nums">
+                      {session.classPin ? formatPinDisplay(session.classPin) : '------'}
+                    </div>
+                  )}
                 </div>
 
                 <div className="text-sm text-slate-600">
@@ -464,13 +796,34 @@ export const HostDashboard: React.FC<HostDashboardProps> = ({
                 </div>
               </div>
 
-              <div className="flex flex-col items-center justify-center">
+              <div className="flex flex-wrap items-center justify-center gap-6">
+                {hotspot?.wifiQrDataUrl && hotspot.ssid && (
+                  <div className="flex flex-col items-center">
+                    <img
+                      src={hotspot.wifiQrDataUrl}
+                      alt={`QR Code Wi-Fi ${hotspot.ssid}`}
+                      className="w-52 h-52 object-contain border-2 border-slate-200 rounded-2xl p-2 bg-white"
+                    />
+                    <span className="mt-2 text-xs font-bold text-slate-700">
+                      1. Wi-Fi : {hotspot.ssid}
+                    </span>
+                  </div>
+                )}
                 {session.qrDataUrl && (
-                  <img
-                    src={session.qrDataUrl}
-                    alt="QR Code vidéoprojecteur"
-                    className="w-72 h-72 object-contain border-2 border-slate-200 rounded-2xl p-3 bg-white"
-                  />
+                  <div className="flex flex-col items-center">
+                    <img
+                      src={session.qrDataUrl}
+                      alt="QR Code vidéoprojecteur"
+                      className={`${
+                        hotspot?.wifiQrDataUrl ? 'w-52 h-52' : 'w-72 h-72'
+                      } object-contain border-2 border-slate-200 rounded-2xl p-3 bg-white`}
+                    />
+                    {hotspot?.wifiQrDataUrl && (
+                      <span className="mt-2 text-xs font-bold text-blue-700">
+                        2. Ouvrir le Hub
+                      </span>
+                    )}
+                  </div>
                 )}
               </div>
             </div>

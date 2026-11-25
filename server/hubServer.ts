@@ -12,6 +12,7 @@ import type {
 } from '../src/types/mesh.ts';
 import { AuthStore, type AuthSessionRecord } from './authStore.ts';
 import { FileStore, MAX_STORAGE_BYTES, sanitizeDownloadFilename } from './fileStore.ts';
+import { HotspotManager } from './hotspotManager.ts';
 import { inspectHostNetwork } from './networkDiagnostic.ts';
 import { SwarmCoordinator } from './swarmCoordinator.ts';
 
@@ -65,9 +66,41 @@ export function createHubServer(port: number): HubInstance {
   const authStore = new AuthStore();
   const fileStore = new FileStore();
   const swarm = new SwarmCoordinator();
+  const hotspotManager = new HotspotManager();
 
-  // Seed initial offline classroom resources so the hub is immediately testable
-  fileStore.seedInitialClassroomResources();
+  // Public read-only lobby namespace so waiting devices see instantaneously if a Hub Host is active, open-access, or free
+  const lobbyIo = io.of('/lobby');
+  let hostDisconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function getHubLockPayload() {
+    return authStore.getHostLockStatus(fileStore.listFiles().length);
+  }
+
+  function broadcastHubLock(): void {
+    lobbyIo.emit('hub:lock-changed', getHubLockPayload());
+  }
+
+  function releaseActiveHostAndCleanup(hostPeerId: string, reason: string): boolean {
+    if (hostDisconnectTimer) {
+      clearTimeout(hostDisconnectTimer);
+      hostDisconnectTimer = null;
+    }
+    const released = authStore.releaseHostSession(hostPeerId);
+    if (!released) return false;
+
+    // Security guarantee: wipe temporary shared files from the ended Hub session & stop any app-started hotspot
+    fileStore.purgeSession();
+    swarm.resetSessionStats();
+    void hotspotManager.stopAppHotspot();
+    io.to('classroom').emit('hub:ended', { reason, endedAt: new Date().toISOString() });
+    io.in('classroom').disconnectSockets(true);
+    broadcastHubLock();
+    return true;
+  }
+
+  lobbyIo.on('connection', (socket) => {
+    socket.emit('hub:lock-changed', getHubLockPayload());
+  });
 
   const incomingDir = path.join(fileStore.baseDir, 'incoming');
   fs.mkdirSync(incomingDir, { recursive: true });
@@ -117,6 +150,7 @@ export function createHubServer(port: number): HubInstance {
 
   function broadcastCatalog(): void {
     io.to('classroom').emit('catalog:updated', fileStore.listFiles());
+    broadcastHubLock();
   }
 
   function broadcastDropbox(): void {
@@ -131,7 +165,9 @@ export function createHubServer(port: number): HubInstance {
       originHint && originHint.startsWith('http') && !originHint.includes('127.0.0.1')
         ? originHint.replace(/\/$/, '')
         : diag.hubUrl;
-    const joinUrl = `${baseUrl}/?join=1&pin=${encodeURIComponent(classPin)}`;
+    const joinUrl = authStore.isOpenAccess()
+      ? `${baseUrl}/?join=auto`
+      : `${baseUrl}/?join=1&pin=${encodeURIComponent(classPin)}`;
     const qrDataUrl = await QRCode.toDataURL(joinUrl, {
       width: 280,
       margin: 2,
@@ -143,19 +179,20 @@ export function createHubServer(port: number): HubInstance {
     return { qrDataUrl, joinUrl };
   }
 
-  // --- Public Hub Status (non-sensitive network diagnostic & readiness) ---
+  // --- Public Hub Status (non-sensitive network diagnostic & host lock status) ---
   app.get('/api/hub/status', (_req, res) => {
     const diagnostic = inspectHostNetwork(port);
     const telemetry = swarm.getTelemetry(fileStore.getDiskUsedBytes(), MAX_STORAGE_BYTES);
     res.json({
       diagnostic,
+      hubLock: getHubLockPayload(),
       filesCount: fileStore.listFiles().length,
       peersCount: telemetry.totalPeers,
       dropboxOpen: fileStore.getDropboxState().isOpen,
     });
   });
 
-  // --- Host Claim (starts/attaches the Host Hub console on the hosting PC) ---
+  // --- Host Claim (exclusive single active Host lock — anyone can host, never 2 at once) ---
   app.post('/api/host/claim', async (req, res) => {
     try {
       const displayName =
@@ -163,11 +200,31 @@ export function createHubServer(port: number): HubInstance {
       const osRaw = typeof req.body?.os === 'string' ? (req.body.os as TargetOS) : 'windows';
       const safeOs: TargetOS = VALID_OS.has(osRaw) ? osRaw : 'windows';
       const originHint = typeof req.body?.originHint === 'string' ? req.body.originHint : undefined;
+      const openAccess = typeof req.body?.openAccess === 'boolean' ? req.body.openAccess : true;
 
-      const session = authStore.createHostSession(displayName, safeOs);
+      const claim = authStore.claimHostSession(displayName, safeOs, openAccess);
+      if (!claim.ok) {
+        res.status(409).json({
+          error: `Un Hub est déjà hébergé par « ${claim.activeHostName} ». Un seul appareil peut héberger le réseau à la fois.`,
+          hubLock: getHubLockPayload(),
+        });
+        return;
+      }
+
+      if (hostDisconnectTimer) {
+        clearTimeout(hostDisconnectTimer);
+        hostDisconnectTimer = null;
+      }
+
+      const session = claim.session;
       const pins = authStore.getPins();
       const diagnostic = inspectHostNetwork(port);
-      const { qrDataUrl, joinUrl } = await buildHostQrDataUrl(originHint);
+      const [qrBundle, hotspot] = await Promise.all([
+        buildHostQrDataUrl(originHint),
+        hotspotManager.autoShareOnHostStart(diagnostic),
+      ]);
+      const hubLock = getHubLockPayload();
+      broadcastHubLock();
 
       res.json({
         session: {
@@ -178,10 +235,12 @@ export function createHubServer(port: number): HubInstance {
           os: session.os,
           classPin: pins.classPin,
           teacherPin: pins.teacherPin,
-          qrDataUrl,
+          qrDataUrl: qrBundle.qrDataUrl,
         },
-        joinUrl,
+        joinUrl: qrBundle.joinUrl,
         diagnostic,
+        hotspot,
+        hubLock,
         files: fileStore.listFiles(),
         dropbox: fileStore.getDropboxState(),
         telemetry: swarm.getTelemetry(fileStore.getDiskUsedBytes(), MAX_STORAGE_BYTES),
@@ -190,6 +249,106 @@ export function createHubServer(port: number): HubInstance {
       console.error('[ClassMesh] /api/host/claim error:', error);
       res.status(500).json({ error: 'Impossible de démarrer la session Hôte.' });
     }
+  });
+
+  // --- Host Release (frees the Hub so another person on the network can host) ---
+  app.post('/api/host/release', requireRoles('host'), (req, res) => {
+    const peerId = req.meshSession?.peerId;
+    if (!peerId) {
+      res.status(401).json({ error: 'Session Hôte introuvable.' });
+      return;
+    }
+    releaseActiveHostAndCleanup(
+      peerId,
+      'L’Hôte a fermé et libéré le Hub. Un autre appareil peut maintenant héberger la session.'
+    );
+    res.json({
+      ok: true,
+      hubLock: getHubLockPayload(),
+    });
+  });
+
+  // --- Host: Toggle Automatic Open Network Access vs PIN-Protected Student Access ---
+  app.post('/api/host/access-mode', requireRoles('host'), async (req, res) => {
+    try {
+      const openAccess = Boolean(req.body?.openAccess);
+      const originHint = typeof req.body?.originHint === 'string' ? req.body.originHint : undefined;
+      authStore.setOpenAccess(openAccess);
+      const { qrDataUrl, joinUrl } = await buildHostQrDataUrl(originHint);
+      const hubLock = getHubLockPayload();
+      broadcastHubLock();
+      res.json({
+        openAccess,
+        qrDataUrl,
+        joinUrl,
+        hubLock,
+      });
+    } catch {
+      res.status(500).json({ error: 'Impossible de modifier le mode d’accès du Hub.' });
+    }
+  });
+
+  // --- Host: Retry Automatic OS Hotspot Activation / Refresh Status ---
+  app.post('/api/host/hotspot/refresh', requireRoles('host'), async (_req, res) => {
+    try {
+      const diagnostic = inspectHostNetwork(port);
+      const hotspot = await hotspotManager.autoShareOnHostStart(diagnostic);
+      res.json({ hotspot, diagnostic });
+    } catch {
+      res.status(500).json({ error: 'Impossible d’actualiser le partage Hotspot.' });
+    }
+  });
+
+  // --- Host: Generate Wi-Fi QR Code in Memory (for macOS / Pocket Router / Custom Hotspot) ---
+  app.post('/api/host/hotspot/wifi-qr', requireRoles('host'), async (req, res) => {
+    try {
+      const ssid = typeof req.body?.ssid === 'string' ? req.body.ssid.trim() : '';
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+      if (!ssid) {
+        res.status(400).json({ error: 'Veuillez indiquer le nom du réseau Wi-Fi (SSID).' });
+        return;
+      }
+      const hotspot = await hotspotManager.setManualWifiQr(ssid, password);
+      res.json({ hotspot });
+    } catch {
+      res.status(500).json({ error: 'Impossible de générer le QR Code Wi-Fi.' });
+    }
+  });
+
+  // --- Instant Open-Access Student Join (No PIN required while Host has automatic sharing enabled) ---
+  app.post('/api/auth/join-open', (req, res) => {
+    const displayName = typeof req.body?.displayName === 'string' ? req.body.displayName : '';
+    const osRaw = typeof req.body?.os === 'string' ? (req.body.os as TargetOS) : 'all';
+    const safeOs: TargetOS = VALID_OS.has(osRaw) ? osRaw : 'all';
+
+    const authResult = authStore.authenticateOpenAccess(displayName, safeOs);
+    if (!authResult.ok) {
+      if (authResult.reason === 'no_host') {
+        res.status(409).json({
+          error: 'Aucun Hub n’est actuellement actif. Un appareil doit d’abord cliquer sur « Héberger le Hub (PC) ».',
+        });
+        return;
+      }
+      res.status(403).json({
+        error: 'L’Hôte a activé la protection par code PIN. Saisissez le PIN Classe pour rejoindre.',
+      });
+      return;
+    }
+
+    const session = authResult.session;
+    res.json({
+      session: {
+        role: session.role,
+        token: session.token,
+        peerId: session.peerId,
+        displayName: session.displayName,
+        os: session.os,
+      },
+      diagnostic: inspectHostNetwork(port),
+      files: fileStore.listFiles(),
+      dropbox: fileStore.getDropboxState(),
+      telemetry: swarm.getTelemetry(fileStore.getDiskUsedBytes(), MAX_STORAGE_BYTES),
+    });
   });
 
   // --- Join Session with Class PIN or Teacher PIN ---
@@ -204,12 +363,19 @@ export function createHubServer(port: number): HubInstance {
       return;
     }
 
-    const session = authStore.authenticateWithPin(pin, displayName, safeOs);
-    if (!session) {
+    const authResult = authStore.authenticateWithPin(pin, displayName, safeOs);
+    if (!authResult.ok) {
+      if (authResult.reason === 'no_host') {
+        res.status(409).json({
+          error: 'Aucun Hub n’est actuellement actif. Un appareil doit d’abord cliquer sur « Héberger le Hub (PC) ».',
+        });
+        return;
+      }
       res.status(401).json({ error: 'Code PIN invalide. Vérifiez le PIN affiché au vidéoprojecteur.' });
       return;
     }
 
+    const session = authResult.session;
     res.json({
       session: {
         role: session.role,
@@ -255,18 +421,6 @@ export function createHubServer(port: number): HubInstance {
       ok: true,
       files: [],
       dropbox: fileStore.getDropboxState(),
-      telemetry: swarm.getTelemetry(fileStore.getDiskUsedBytes(), MAX_STORAGE_BYTES),
-    });
-  });
-
-  // --- Host: Restore Demo Classroom Pack (after purge, convenient for demo/class reset) ---
-  app.post('/api/session/seed-demo', requireRoles('host', 'teacher'), (_req, res) => {
-    fileStore.seedInitialClassroomResources();
-    broadcastCatalog();
-    broadcastTelemetry();
-    res.json({
-      ok: true,
-      files: fileStore.listFiles(),
       telemetry: swarm.getTelemetry(fileStore.getDiskUsedBytes(), MAX_STORAGE_BYTES),
     });
   });
@@ -537,6 +691,12 @@ export function createHubServer(port: number): HubInstance {
     socketByPeerId.set(session.peerId, socket.id);
     peerIdBySocketId.set(socket.id, session.peerId);
 
+    // If the active Host reconnected within the grace window, cancel auto-release
+    if (session.role === 'host' && hostDisconnectTimer) {
+      clearTimeout(hostDisconnectTimer);
+      hostDisconnectTimer = null;
+    }
+
     socket.join('classroom');
     if (session.role === 'teacher' || session.role === 'host') {
       socket.join('teachers');
@@ -650,6 +810,20 @@ export function createHubServer(port: number): HubInstance {
         swarm.removePeer(peerId);
         io.to('classroom').emit('swarm:peer-left', { peerId });
         broadcastTelemetry();
+
+        // Auto-release exclusive Host lock if the Host disconnects and does not return within 15s
+        const activeHost = authStore.getActiveHost();
+        if (activeHost && activeHost.peerId === peerId) {
+          if (hostDisconnectTimer) clearTimeout(hostDisconnectTimer);
+          hostDisconnectTimer = setTimeout(() => {
+            if (!socketByPeerId.has(peerId)) {
+              releaseActiveHostAndCleanup(
+                peerId,
+                'L’Hôte s’est déconnecté. Le Hub a été libéré automatiquement.'
+              );
+            }
+          }, 15_000);
+        }
       }
     });
   });

@@ -350,7 +350,9 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
 
         {visibleFiles.length === 0 ? (
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 text-center text-sm text-slate-500 dark:text-slate-400">
-            Aucun fichier disponible pour ce filtre. Essayez « Tous les fichiers » ou attendez la publication du professeur.
+            {files.length === 0
+              ? 'Aucun fichier partagé sur le réseau pour le moment. Vous ne voyez ici uniquement les fichiers explicitement publiés par l’Hôte du Hub.'
+              : 'Aucun fichier ne correspond à ce filtre OS. Essayez « Tous les fichiers ».'}
           </div>
         ) : (
           <div className="space-y-3">

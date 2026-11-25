@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { TargetOS, UserRole } from '../src/types/mesh.ts';
+import type { HubLockStatus, TargetOS, UserRole } from '../src/types/mesh.ts';
 
 export interface AuthSessionRecord {
   token: string;
@@ -8,6 +8,13 @@ export interface AuthSessionRecord {
   displayName: string;
   os: TargetOS;
   createdAt: number;
+}
+
+export interface ActiveHostRecord {
+  token: string;
+  peerId: string;
+  displayName: string;
+  claimedAt: string;
 }
 
 function generateSixDigitPin(): string {
@@ -28,6 +35,9 @@ export class AuthStore {
   private classPin: string;
   private teacherPin: string;
   private sessions = new Map<string, AuthSessionRecord>();
+  private activeHost: ActiveHostRecord | null = null;
+  private openAccess = true;
+  private guestCounter = 0;
 
   constructor() {
     this.classPin = this.validateEnvPin(process.env.CLASSMESH_CLASS_PIN) ?? generateSixDigitPin();
@@ -62,28 +72,131 @@ export class AuthStore {
     return this.getPins();
   }
 
-  createHostSession(displayName: string, os: TargetOS): AuthSessionRecord {
+  isOpenAccess(): boolean {
+    return this.openAccess;
+  }
+
+  setOpenAccess(enabled: boolean): boolean {
+    this.openAccess = Boolean(enabled);
+    return this.openAccess;
+  }
+
+  getHostLockStatus(filesCount = 0): HubLockStatus {
+    return {
+      hostActive: this.activeHost !== null,
+      activeHostName: this.activeHost?.displayName ?? null,
+      claimedAt: this.activeHost?.claimedAt ?? null,
+      openAccess: this.activeHost !== null && this.openAccess,
+      filesCount,
+    };
+  }
+
+  getActiveHost(): ActiveHostRecord | null {
+    return this.activeHost;
+  }
+
+  /**
+   * Exclusive Single-Host Claim:
+   * Anyone on the LAN can host the Hub, but NEVER two hosts at the same time.
+   * Defaults to automatic open network sharing (`openAccess = true`) so anyone on the LAN
+   * can immediately fetch shared files without needing a PIN (toggleable by the Host anytime).
+   */
+  claimHostSession(
+    displayName: string,
+    os: TargetOS,
+    openAccess = true
+  ): { ok: true; session: AuthSessionRecord } | { ok: false; activeHostName: string } {
+    if (this.activeHost !== null) {
+      return { ok: false, activeHostName: this.activeHost.displayName };
+    }
+
     const token = crypto.randomBytes(32).toString('hex');
+    const cleanName = displayName.trim().slice(0, 48) || 'Hôte Réseau';
     const record: AuthSessionRecord = {
       token,
       peerId: `host-${crypto.randomBytes(6).toString('hex')}`,
       role: 'host',
-      displayName: displayName.trim().slice(0, 48) || 'Hôte Réseau',
+      displayName: cleanName,
       os,
       createdAt: Date.now(),
     };
+
     this.sessions.set(token, record);
-    return record;
+    this.openAccess = Boolean(openAccess);
+    this.guestCounter = 0;
+    this.activeHost = {
+      token,
+      peerId: record.peerId,
+      displayName: record.displayName,
+      claimedAt: new Date().toISOString(),
+    };
+
+    return { ok: true, session: record };
+  }
+
+  /**
+   * Releases the exclusive Host lock (by active host token or disconnect timeout),
+   * revokes all session tokens from the ended Hub session, and rotates PINs for the next Host.
+   */
+  releaseHostSession(hostPeerId?: string): boolean {
+    if (!this.activeHost) return false;
+    if (hostPeerId && this.activeHost.peerId !== hostPeerId) {
+      return false;
+    }
+
+    this.activeHost = null;
+    this.openAccess = true;
+    this.guestCounter = 0;
+    this.sessions.clear();
+    this.regeneratePins();
+    return true;
+  }
+
+  /**
+   * Instant open-access join for read-only Student role when the Host has enabled automatic sharing.
+   * Strictly restricted to the 'student' role (can only view/download files explicitly published
+   * into the session vault; can never upload, delete, or access the Host's computer).
+   */
+  authenticateOpenAccess(
+    displayName: string,
+    os: TargetOS
+  ): { ok: true; session: AuthSessionRecord } | { ok: false; reason: 'no_host' | 'pin_required' } {
+    if (!this.activeHost) {
+      return { ok: false, reason: 'no_host' };
+    }
+    if (!this.openAccess) {
+      return { ok: false, reason: 'pin_required' };
+    }
+
+    this.guestCounter += 1;
+    const token = crypto.randomBytes(32).toString('hex');
+    const cleanName = displayName.trim().slice(0, 48) || `Appareil #${this.guestCounter}`;
+
+    const record: AuthSessionRecord = {
+      token,
+      peerId: `stu-${crypto.randomBytes(6).toString('hex')}`,
+      role: 'student',
+      displayName: cleanName,
+      os,
+      createdAt: Date.now(),
+    };
+
+    this.sessions.set(token, record);
+    return { ok: true, session: record };
   }
 
   authenticateWithPin(
     pin: string,
     displayName: string,
     os: TargetOS
-  ): AuthSessionRecord | null {
+  ): { ok: true; session: AuthSessionRecord } | { ok: false; reason: 'no_host' | 'invalid_pin' } {
+    if (!this.activeHost) {
+      return { ok: false, reason: 'no_host' };
+    }
+
     const cleanPin = pin.replace(/\s+/g, '');
     if (!/^\d{4,8}$/.test(cleanPin)) {
-      return null;
+      return { ok: false, reason: 'invalid_pin' };
     }
 
     let role: UserRole | null = null;
@@ -93,7 +206,7 @@ export class AuthStore {
       role = 'student';
     }
 
-    if (!role) return null;
+    if (!role) return { ok: false, reason: 'invalid_pin' };
 
     const token = crypto.randomBytes(32).toString('hex');
     const cleanName =
@@ -109,7 +222,7 @@ export class AuthStore {
     };
 
     this.sessions.set(token, record);
-    return record;
+    return { ok: true, session: record };
   }
 
   verifyBearerHeader(headerValue: string | undefined): AuthSessionRecord | null {

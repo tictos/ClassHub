@@ -128,11 +128,13 @@ export const TopBar: React.FC<TopBarProps> = ({
             <button
               type="button"
               onClick={onLeaveSession}
-              aria-label="Quitter la session"
+              aria-label={session.role === 'host' ? 'Libérer le Hub' : 'Quitter la session'}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-              <span className="hidden sm:inline">Quitter</span>
+              <span className="hidden sm:inline">
+                {session.role === 'host' ? 'Libérer le Hub' : 'Quitter'}
+              </span>
             </button>
           )}
         </div>

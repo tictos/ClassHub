@@ -106,6 +106,33 @@ export interface SessionInfo {
   qrDataUrl?: string;
 }
 
+export interface HubLockStatus {
+  hostActive: boolean;
+  activeHostName: string | null;
+  claimedAt: string | null;
+  openAccess: boolean;
+  filesCount: number;
+}
+
+export type HotspotStatusCode =
+  | 'hotspot_active'
+  | 'lan_ready'
+  | 'manual_os_required'
+  | 'error';
+
+export interface HotspotShareState {
+  status: HotspotStatusCode;
+  ssid: string | null;
+  password: string | null;
+  bandHint: string;
+  message: string;
+  canAutoToggle: boolean;
+  startedByApp: boolean;
+  wifiQrDataUrl: string | null;
+  platform: string;
+  updatedAt: string;
+}
+
 export interface ChunkAssignmentPlan {
   fileId: string;
   initialHostChunks: number[];

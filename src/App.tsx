@@ -3,6 +3,8 @@ import { io, type Socket } from 'socket.io-client';
 import type {
   DropboxState,
   HomeworkSubmission,
+  HotspotShareState,
+  HubLockStatus,
   NetworkDiagnosticSummary,
   SessionInfo,
   SharedFileMeta,
@@ -39,8 +41,17 @@ const EMPTY_DROPBOX: DropboxState = {
   submissionsCount: 0,
 };
 
+const EMPTY_HUB_LOCK: HubLockStatus = {
+  hostActive: false,
+  activeHostName: null,
+  claimedAt: null,
+  openAccess: false,
+  filesCount: 0,
+};
+
 const HOST_NAV: TopBarNavItem[] = [
   { id: 'overview', label: 'Tableau de bord' },
+  { id: 'files', label: 'Fichiers partagés' },
   { id: 'swarm', label: 'Essaim P2P' },
   { id: 'hotspot', label: 'Assistant Hotspot' },
 ];
@@ -54,6 +65,8 @@ export default function App() {
   const [session, setSession] = useState<SessionInfo | null>(null);
   const [joinUrl, setJoinUrl] = useState<string>('');
   const [diagnostic, setDiagnostic] = useState<NetworkDiagnosticSummary | null>(null);
+  const [hotspot, setHotspot] = useState<HotspotShareState | null>(null);
+  const [hubLock, setHubLock] = useState<HubLockStatus>(EMPTY_HUB_LOCK);
   const [files, setFiles] = useState<SharedFileMeta[]>([]);
   const [dropbox, setDropbox] = useState<DropboxState>(EMPTY_DROPBOX);
   const [submissions, setSubmissions] = useState<HomeworkSubmission[]>([]);
@@ -77,17 +90,36 @@ export default function App() {
 
   const initialPin = urlParams.get('pin') || '';
 
-  // Load initial public Hub diagnostic on landing screen
-  useEffect(() => {
+  const refreshPublicStatus = useCallback(() => {
     fetch('/api/hub/status')
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (data?.diagnostic) {
           setDiagnostic(data.diagnostic as NetworkDiagnosticSummary);
         }
+        if (data?.hubLock) {
+          setHubLock(data.hubLock as HubLockStatus);
+        }
       })
       .catch(() => undefined);
   }, []);
+
+  // Load initial public Hub diagnostic + subscribe to live /lobby lock updates while unsigned
+  useEffect(() => {
+    refreshPublicStatus();
+
+    if (session) return;
+    const lobbySocket = io(`${window.location.origin}/lobby`, {
+      reconnection: true,
+      reconnectionDelay: 1500,
+    });
+    lobbySocket.on('hub:lock-changed', (nextLock: HubLockStatus) => {
+      if (nextLock) setHubLock(nextLock);
+    });
+    return () => {
+      lobbySocket.disconnect();
+    };
+  }, [session, refreshPublicStatus]);
 
   const handleStartHost = useCallback(
     async (hubName: string) => {
@@ -104,6 +136,9 @@ export default function App() {
           }),
         });
         const data = await res.json();
+        if (data?.hubLock) {
+          setHubLock(data.hubLock as HubLockStatus);
+        }
         if (!res.ok) {
           setAuthError(data.error || 'Impossible de lancer le Hub.');
           return;
@@ -111,6 +146,7 @@ export default function App() {
         setSession(data.session as SessionInfo);
         setJoinUrl(data.joinUrl || '');
         if (data.diagnostic) setDiagnostic(data.diagnostic);
+        if (data.hotspot) setHotspot(data.hotspot as HotspotShareState);
         if (Array.isArray(data.files)) setFiles(data.files);
         if (data.dropbox) setDropbox(data.dropbox);
         if (data.telemetry) setTelemetry(data.telemetry);
@@ -124,15 +160,53 @@ export default function App() {
     [clientOs]
   );
 
-  // Support Electron auto-launch (?role=host) or ?autostart=1
+  const handleJoinOpen = useCallback(
+    async (displayName: string) => {
+      setIsBusy(true);
+      setAuthError(null);
+      try {
+        const res = await fetch('/api/auth/join-open', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            displayName,
+            os: clientOs,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setAuthError(data.error || 'Accès libre indisponible.');
+          return;
+        }
+        setSession(data.session as SessionInfo);
+        if (data.diagnostic) setDiagnostic(data.diagnostic);
+        if (Array.isArray(data.files)) setFiles(data.files);
+        if (data.dropbox) setDropbox(data.dropbox);
+        if (data.telemetry) setTelemetry(data.telemetry);
+      } catch {
+        setAuthError('Connexion au Hub local impossible.');
+      } finally {
+        setIsBusy(false);
+      }
+    },
+    [clientOs]
+  );
+
+  // Support Electron auto-launch (?role=host), ?autostart=1, or instant QR open-access join (?join=auto)
   const autoStartedRef = useRef(false);
   useEffect(() => {
     if (autoStartedRef.current) return;
     if (urlParams.get('role') === 'host' || urlParams.get('autostart') === '1') {
       autoStartedRef.current = true;
       void handleStartHost('Hub Salle de Classe');
+    } else if (urlParams.get('join') === 'auto') {
+      autoStartedRef.current = true;
+      if (typeof window !== 'undefined') {
+        window.history.replaceState({}, '', window.location.pathname);
+      }
+      void handleJoinOpen('');
     }
-  }, [urlParams, handleStartHost]);
+  }, [urlParams, handleStartHost, handleJoinOpen]);
 
   const handleJoinSession = useCallback(
     async (pin: string, displayName: string) => {
@@ -229,6 +303,21 @@ export default function App() {
       setTimeout(() => setSessionNotice(null), 6000);
     });
 
+    socket.on('hub:ended', (payload: { reason?: string }) => {
+      engine.destroy();
+      void engine.storage.clearAll();
+      socket.disconnect();
+      setSession(null);
+      setFiles([]);
+      setTransfers({});
+      setSubmissions([]);
+      setHubLock(EMPTY_HUB_LOCK);
+      setSessionNotice(
+        payload?.reason || 'La session du Hub a été fermée par l’Hôte. Vous pouvez maintenant héberger un nouveau Hub.'
+      );
+      setTimeout(() => setSessionNotice(null), 8000);
+    });
+
     return () => {
       engine.destroy();
       socket.disconnect();
@@ -241,14 +330,89 @@ export default function App() {
     engineRef.current?.setForceHttpFallback(forceHttpFallback);
   }, [forceHttpFallback]);
 
-  const handleLeaveSession = () => {
+  const handleLeaveSession = async () => {
+    const currentSession = session;
+    if (currentSession?.role === 'host') {
+      try {
+        const res = await fetch('/api/host/release', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${currentSession.token}` },
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.hubLock) setHubLock(data.hubLock as HubLockStatus);
+        }
+      } catch {
+        // Proceed with local cleanup even if network call fails
+      }
+    }
+
     engineRef.current?.destroy();
     socketRef.current?.disconnect();
     setSession(null);
+    setHotspot(null);
+    setFiles([]);
     setTransfers({});
     setSubmissions([]);
     setAuthError(null);
-    setSessionNotice(null);
+    setSessionNotice(
+      currentSession?.role === 'host'
+        ? 'Hub libéré et fichiers temporaires effacés. Un autre appareil peut maintenant héberger la session.'
+        : null
+    );
+    if (currentSession?.role === 'host') {
+      setTimeout(() => setSessionNotice(null), 6000);
+    }
+    refreshPublicStatus();
+  };
+
+  const handleToggleOpenAccess = async (enabled: boolean) => {
+    if (!session) return;
+    const res = await fetch('/api/host/access-mode', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${session.token}`,
+      },
+      body: JSON.stringify({
+        openAccess: enabled,
+        originHint: window.location.origin,
+      }),
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data.hubLock) setHubLock(data.hubLock as HubLockStatus);
+    if (data.joinUrl) setJoinUrl(data.joinUrl);
+    if (data.qrDataUrl) {
+      setSession((prev) => (prev ? { ...prev, qrDataUrl: data.qrDataUrl } : prev));
+    }
+  };
+
+  const handleRefreshHotspot = async () => {
+    if (!session) return;
+    const res = await fetch('/api/host/hotspot/refresh', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${session.token}` },
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data.hotspot) setHotspot(data.hotspot as HotspotShareState);
+    if (data.diagnostic) setDiagnostic(data.diagnostic as NetworkDiagnosticSummary);
+  };
+
+  const handleGenerateWifiQr = async (ssid: string, password: string) => {
+    if (!session) return;
+    const res = await fetch('/api/host/hotspot/wifi-qr', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${session.token}`,
+      },
+      body: JSON.stringify({ ssid, password }),
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data.hotspot) setHotspot(data.hotspot as HotspotShareState);
   };
 
   const handleRegeneratePins = async () => {
@@ -292,17 +456,10 @@ export default function App() {
     }
   };
 
-  const handleRestoreDemoPack = async () => {
-    if (!session) return;
-    const res = await fetch('/api/session/seed-demo', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${session.token}` },
-    });
-    if (res.ok) {
-      const data = await res.json();
-      if (Array.isArray(data.files)) setFiles(data.files);
-      if (data.telemetry) setTelemetry(data.telemetry);
-    }
+  const handleFileUploaded = (uploadedFile: SharedFileMeta) => {
+    setFiles((prev) =>
+      prev.some((f) => f.id === uploadedFile.id) ? prev : [uploadedFile, ...prev]
+    );
   };
 
   const handleDeleteFile = async (fileId: string) => {
@@ -364,7 +521,7 @@ export default function App() {
         session={session}
         theme={theme}
         onToggleTheme={toggleTheme}
-        onLeaveSession={handleLeaveSession}
+        onLeaveSession={() => void handleLeaveSession()}
         navItems={session?.role === 'host' ? HOST_NAV : []}
         activeNavId={hostTab}
         onSelectNav={(id) => setHostTab(id as HostTabId)}
@@ -384,10 +541,12 @@ export default function App() {
         {!session && (
           <LandingView
             diagnostic={diagnostic}
+            hubLock={hubLock}
             clientOs={clientOs}
             initialPin={initialPin}
             onStartHost={handleStartHost}
             onJoinSession={handleJoinSession}
+            onJoinOpen={handleJoinOpen}
             isBusy={isBusy}
             errorMessage={authError}
           />
@@ -397,14 +556,20 @@ export default function App() {
           <HostDashboard
             session={session}
             joinUrl={joinUrl}
+            openAccess={hubLock.openAccess}
             diagnostic={diagnostic}
+            hotspot={hotspot}
             files={files}
             telemetry={telemetry}
             activeTab={hostTab}
             onChangeTab={setHostTab}
             onRegeneratePins={handleRegeneratePins}
+            onToggleOpenAccess={handleToggleOpenAccess}
+            onRefreshHotspot={handleRefreshHotspot}
+            onGenerateWifiQr={handleGenerateWifiQr}
             onPurgeSession={handlePurgeSession}
-            onRestoreDemoPack={handleRestoreDemoPack}
+            onFileUploaded={handleFileUploaded}
+            onDeleteFile={handleDeleteFile}
             isDark={theme === 'dark'}
           />
         )}
@@ -415,11 +580,7 @@ export default function App() {
             files={files}
             dropbox={dropbox}
             submissions={submissions}
-            onFileUploaded={(uploadedFile) => {
-              setFiles((prev) =>
-                prev.some((f) => f.id === uploadedFile.id) ? prev : [uploadedFile, ...prev]
-              );
-            }}
+            onFileUploaded={handleFileUploaded}
             onDeleteFile={handleDeleteFile}
             onUpdateDropbox={handleUpdateDropbox}
           />
