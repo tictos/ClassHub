@@ -20,6 +20,7 @@ export interface NetworkDiagnosticSummary {
   primaryIp: string;
   port: number;
   hubUrl: string;
+  hasReachableLan: boolean;
   band: WifiBandType;
   headline: string;
   recommendation: string;

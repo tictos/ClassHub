@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   Copy,
   Globe,
@@ -41,6 +42,7 @@ interface HostDashboardProps {
   onRegeneratePins: () => Promise<void>;
   onToggleOpenAccess: (enabled: boolean) => Promise<void>;
   onRefreshHotspot: () => Promise<void>;
+  onRefreshNetwork: (preferredIp?: string) => Promise<void>;
   onGenerateWifiQr: (ssid: string, password: string) => Promise<void>;
   onPurgeSession: () => Promise<void>;
   onFileUploaded: (file: SharedFileMeta) => void;
@@ -61,6 +63,7 @@ export const HostDashboard: React.FC<HostDashboardProps> = ({
   onRegeneratePins,
   onToggleOpenAccess,
   onRefreshHotspot,
+  onRefreshNetwork,
   onGenerateWifiQr,
   onPurgeSession,
   onFileUploaded,
@@ -117,6 +120,15 @@ export const HostDashboard: React.FC<HostDashboardProps> = ({
     setBusyAction('hotspot');
     try {
       await onRefreshHotspot();
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleNetworkRefresh = async (preferredIp?: string) => {
+    setBusyAction('network');
+    try {
+      await onRefreshNetwork(preferredIp);
     } finally {
       setBusyAction(null);
     }
@@ -315,6 +327,19 @@ export const HostDashboard: React.FC<HostDashboardProps> = ({
                   {hotspot?.wifiQrDataUrl ? 'Modifier QR Wi-Fi' : 'QR Code Wi-Fi'}
                 </button>
 
+                <button
+                  type="button"
+                  onClick={() => void handleNetworkRefresh()}
+                  disabled={busyAction === 'network'}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 hover:bg-slate-100 dark:hover:bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-200 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${busyAction === 'network' ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  Actualiser l’IP
+                </button>
+
                 {hotspot?.canAutoToggle && (
                   <button
                     type="button"
@@ -331,6 +356,33 @@ export const HostDashboard: React.FC<HostDashboardProps> = ({
                 )}
               </div>
             </div>
+
+            {diagnostic && !diagnostic.hasReachableLan && (
+              <div
+                data-testid="no-lan-warning"
+                role="alert"
+                className="mt-4 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 p-4 text-xs text-amber-950 dark:text-amber-200 space-y-2"
+              >
+                <div className="flex items-center gap-2 font-bold text-sm">
+                  <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>Aucun réseau Wi-Fi / Hotspot actif détecté sur cet ordinateur</span>
+                </div>
+                <p className="leading-relaxed">
+                  Le serveur fonctionne bien sur votre PC, mais sans lien Wi-Fi ou câble commun (<span className="font-mono">127.0.0.1</span> uniquement), les téléphones et autres PC ne peuvent pas encore le joindre.
+                </p>
+                <ol className="list-decimal list-inside space-y-1 text-amber-900 dark:text-amber-200/90">
+                  <li>
+                    <strong>Solution la plus rapide (100 % hors-ligne) :</strong> activez le <strong>Point d’accès / Partage de connexion</strong> sur un smartphone (même <em>sans données mobiles / sans internet</em>) et connectez cet ordinateur + les élèves à ce Wi-Fi.
+                  </li>
+                  <li>
+                    <strong>Ou :</strong> activez le <strong>Point d’accès sans fil</strong> de votre PC (Windows/Linux) ou un routeur Wi-Fi local sans internet.
+                  </li>
+                  <li>
+                    Dès que la connexion est établie, l’adresse <span className="font-mono">192.168.x.x</span> et le QR Code se mettent à jour automatiquement (ou cliquez sur <strong>Actualiser l’IP</strong>).
+                  </li>
+                </ol>
+              </div>
+            )}
 
             {showWifiQrForm && (
               <form
@@ -400,9 +452,31 @@ export const HostDashboard: React.FC<HostDashboardProps> = ({
                   <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
                     Adresse locale du Hub :{' '}
                     <span className="font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
-                      {diagnostic?.hubUrl || joinUrl}
+                      {joinUrl ? joinUrl.replace(/\/\?join=.*$/, '') : diagnostic?.hubUrl}
                     </span>
                   </p>
+                  {diagnostic && diagnostic.interfaces.length > 1 && (
+                    <div className="mt-2 flex items-center gap-2">
+                      <label
+                        htmlFor="host-interface-select"
+                        className="text-xs font-medium text-slate-500 dark:text-slate-400"
+                      >
+                        Interface réseau :
+                      </label>
+                      <select
+                        id="host-interface-select"
+                        onChange={(e) => void handleNetworkRefresh(e.target.value)}
+                        defaultValue={diagnostic.primaryIp}
+                        className="rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs font-mono text-slate-800 dark:text-slate-200"
+                      >
+                        {diagnostic.interfaces.map((iface) => (
+                          <option key={`${iface.name}-${iface.address}`} value={iface.address}>
+                            {iface.name} — {iface.address} ({iface.kind})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-2">

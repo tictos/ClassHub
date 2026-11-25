@@ -13,7 +13,7 @@ import type {
 import { AuthStore, type AuthSessionRecord } from './authStore.ts';
 import { FileStore, MAX_STORAGE_BYTES, sanitizeDownloadFilename } from './fileStore.ts';
 import { HotspotManager } from './hotspotManager.ts';
-import { inspectHostNetwork } from './networkDiagnostic.ts';
+import { inspectHostNetwork, resolveShareableBaseUrl } from './networkDiagnostic.ts';
 import { SwarmCoordinator } from './swarmCoordinator.ts';
 
 declare global {
@@ -71,6 +71,7 @@ export function createHubServer(port: number): HubInstance {
   // Public read-only lobby namespace so waiting devices see instantaneously if a Hub Host is active, open-access, or free
   const lobbyIo = io.of('/lobby');
   let hostDisconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let selectedHostIp: string | undefined = undefined;
 
   function getHubLockPayload() {
     return authStore.getHostLockStatus(fileStore.listFiles().length);
@@ -88,6 +89,7 @@ export function createHubServer(port: number): HubInstance {
     const released = authStore.releaseHostSession(hostPeerId);
     if (!released) return false;
 
+    selectedHostIp = undefined;
     // Security guarantee: wipe temporary shared files from the ended Hub session & stop any app-started hotspot
     fileStore.purgeSession();
     swarm.resetSessionStats();
@@ -161,10 +163,7 @@ export function createHubServer(port: number): HubInstance {
   async function buildHostQrDataUrl(originHint?: string): Promise<{ qrDataUrl: string; joinUrl: string }> {
     const diag = inspectHostNetwork(port);
     const { classPin } = authStore.getPins();
-    const baseUrl =
-      originHint && originHint.startsWith('http') && !originHint.includes('127.0.0.1')
-        ? originHint.replace(/\/$/, '')
-        : diag.hubUrl;
+    const baseUrl = resolveShareableBaseUrl(diag, originHint, selectedHostIp);
     const joinUrl = authStore.isOpenAccess()
       ? `${baseUrl}/?join=auto`
       : `${baseUrl}/?join=1&pin=${encodeURIComponent(classPin)}`;
@@ -289,13 +288,54 @@ export function createHubServer(port: number): HubInstance {
   });
 
   // --- Host: Retry Automatic OS Hotspot Activation / Refresh Status ---
-  app.post('/api/host/hotspot/refresh', requireRoles('host'), async (_req, res) => {
+  app.post('/api/host/hotspot/refresh', requireRoles('host'), async (req, res) => {
     try {
+      const originHint = typeof req.body?.originHint === 'string' ? req.body.originHint : undefined;
       const diagnostic = inspectHostNetwork(port);
-      const hotspot = await hotspotManager.autoShareOnHostStart(diagnostic);
-      res.json({ hotspot, diagnostic });
+      const [hotspot, qrBundle] = await Promise.all([
+        hotspotManager.autoShareOnHostStart(diagnostic),
+        buildHostQrDataUrl(originHint),
+      ]);
+      res.json({
+        hotspot,
+        diagnostic,
+        qrDataUrl: qrBundle.qrDataUrl,
+        joinUrl: qrBundle.joinUrl,
+      });
     } catch {
       res.status(500).json({ error: 'Impossible d’actualiser le partage Hotspot.' });
+    }
+  });
+
+  // --- Host: Refresh Detected Network Interfaces & Optionally Pick Active LAN IP for QR Code ---
+  app.post('/api/host/network/refresh', requireRoles('host'), async (req, res) => {
+    try {
+      const originHint = typeof req.body?.originHint === 'string' ? req.body.originHint : undefined;
+      const preferredIpRaw =
+        typeof req.body?.preferredIp === 'string' ? req.body.preferredIp.trim() : undefined;
+      const diagnostic = inspectHostNetwork(port);
+
+      if (preferredIpRaw) {
+        const matched = diagnostic.interfaces.some((iface) => iface.address === preferredIpRaw);
+        selectedHostIp = matched ? preferredIpRaw : undefined;
+      } else if (
+        selectedHostIp &&
+        !diagnostic.interfaces.some((iface) => iface.address === selectedHostIp)
+      ) {
+        selectedHostIp = undefined;
+      }
+
+      const qrBundle = await buildHostQrDataUrl(originHint);
+      const hotspot = hotspotManager.getState() ?? (await hotspotManager.autoShareOnHostStart(diagnostic));
+      res.json({
+        diagnostic,
+        hotspot,
+        selectedIp: selectedHostIp ?? diagnostic.primaryIp,
+        qrDataUrl: qrBundle.qrDataUrl,
+        joinUrl: qrBundle.joinUrl,
+      });
+    } catch {
+      res.status(500).json({ error: 'Impossible d’actualiser les interfaces réseau.' });
     }
   });
 

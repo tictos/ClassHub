@@ -123,8 +123,9 @@ export class HotspotManager {
         ssid: null,
         password: null,
         bandHint,
-        message:
-          'Hub partagé sur le réseau local (0.0.0.0). Sur macOS, activez le Partage Internet Wi-Fi dans Réglages Système si vous n’utilisez pas déjà le Wi-Fi de la salle.',
+        message: diagnostic.hasReachableLan
+          ? `Hub accessible sur le réseau local (${diagnostic.hubUrl}). Sur macOS, utilisez ce Wi-Fi commun ou activez le Partage Internet dans Réglages Système.`
+          : 'Aucun réseau Wi-Fi actif détecté sur ce Mac (127.0.0.1 uniquement). Connectez ce Mac et les élèves à un même Wi-Fi / Point d’accès de téléphone (même sans internet), puis actualisez le réseau.',
         canAutoToggle: false,
         startedByApp: false,
         wifiQrDataUrl: null,
@@ -136,11 +137,15 @@ export class HotspotManager {
     }
 
     const lanReady: HotspotShareState = {
-      status: 'lan_ready',
+      status: diagnostic.hasReachableLan ? 'lan_ready' : 'manual_os_required',
       ssid: null,
       password: null,
       bandHint,
-      message: `Hub partagé automatiquement sur tout le réseau local (${diagnostic.hubUrl}). Tous les appareils connectés au même Wi-Fi ou routeur peuvent y accéder directement.`,
+      message: diagnostic.hasReachableLan
+        ? `Hub partagé automatiquement sur tout le réseau local (${diagnostic.hubUrl}). Tous les appareils connectés au même Wi-Fi ou routeur peuvent y accéder directement.`
+        : 'Serveur prêt sur le port ' +
+          diagnostic.port +
+          ', mais aucune interface Wi-Fi / LAN active n’est détectée (127.0.0.1). Connectez ce PC à un point d’accès (même hors-ligne) ou un routeur local, puis cliquez sur Actualiser le réseau.',
       canAutoToggle: false,
       startedByApp: false,
       wifiQrDataUrl: null,

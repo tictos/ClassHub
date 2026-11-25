@@ -27,19 +27,101 @@ export function isPrivateIPv4(ip: string): boolean {
   return false;
 }
 
-export function classifyInterface(raw: RawInterfaceInput): NetworkInterfaceDiagnostic {
+export function isLinkLocalIPv4(ip: string): boolean {
+  return /^169\.254\.\d{1,3}\.\d{1,3}$/.test(ip);
+}
+
+/**
+ * Filters out virtual/VPN/container interfaces (Docker, WSL, VMware, VirtualBox, macOS utun/awdl/llw)
+ * that other phones and laptops in a classroom can never reach over Wi-Fi/LAN.
+ */
+export function isVirtualInterfaceName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return (
+    lower.startsWith('docker') ||
+    lower.startsWith('veth') ||
+    lower.startsWith('br-') ||
+    lower.startsWith('virbr') ||
+    lower.startsWith('vmnet') ||
+    lower.startsWith('vboxnet') ||
+    lower.startsWith('utun') ||
+    lower.startsWith('awdl') ||
+    lower.startsWith('llw') ||
+    lower.startsWith('anpi') ||
+    lower.startsWith('tun') ||
+    lower.startsWith('tap') ||
+    lower.startsWith('wg') ||
+    lower.startsWith('tailscale') ||
+    lower.startsWith('zt') ||
+    lower.includes('wsl') ||
+    lower.includes('hyper-v') ||
+    lower.includes('vethernet') ||
+    lower.includes('virtualbox') ||
+    lower.includes('vmware') ||
+    lower.includes('loopback')
+  );
+}
+
+export function isLoopbackHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  return lower === 'localhost' || lower === '127.0.0.1' || lower === '::1' || lower === '0.0.0.0';
+}
+
+/**
+ * Resolves the URL encoded in the Host QR Code & Join link.
+ * Critical offline fix: when the Host opens the app on `http://localhost:3000`,
+ * NEVER encode `localhost` in the QR Code (phones scanning `localhost` connect to themselves!).
+ * Always use the detected LAN/Hotspot IPv4 (`http://192.168.x.x:3000`) instead, unless the app
+ * is hosted on a real non-local domain (e.g. cloud preview) or a non-loopback LAN URL.
+ */
+export function resolveShareableBaseUrl(
+  diag: NetworkDiagnosticSummary,
+  originHint?: string,
+  preferredIp?: string
+): string {
+  if (preferredIp && diag.interfaces.some((iface) => iface.address === preferredIp)) {
+    return `http://${preferredIp}:${diag.port}`;
+  }
+
+  if (originHint) {
+    try {
+      const parsed = new URL(originHint);
+      if (
+        (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+        !isLoopbackHostname(parsed.hostname)
+      ) {
+        return parsed.origin;
+      }
+    } catch {
+      // Ignore malformed origin hints
+    }
+  }
+
+  return diag.hubUrl;
+}
+
+export function classifyInterface(
+  raw: RawInterfaceInput,
+  platform: string = process.platform
+): NetworkInterfaceDiagnostic {
   const lower = raw.name.toLowerCase();
   const isHotspot =
     lower.includes('ap') ||
     lower.includes('hotspot') ||
+    lower === 'bridge100' ||
     lower.includes('bridge') ||
     lower.includes('local area connection*') ||
     lower.includes('wi-fi direct') ||
     raw.address.startsWith('192.168.137.') ||
-    raw.address.startsWith('10.42.0.');
+    raw.address.startsWith('192.168.2.') ||
+    raw.address.startsWith('10.42.0.') ||
+    raw.address.startsWith('172.20.10.');
+
+  const isMacPrimaryWifi = platform === 'darwin' && lower === 'en0';
 
   const isWifi =
     raw.isWireless === true ||
+    isMacPrimaryWifi ||
     lower.startsWith('wl') ||
     lower.includes('wi-fi') ||
     lower.includes('wifi') ||
@@ -53,7 +135,7 @@ export function classifyInterface(raw: RawInterfaceInput): NetworkInterfaceDiagn
       lower.startsWith('enp') ||
       lower.startsWith('eno') ||
       lower.startsWith('ens') ||
-      lower === 'en0' ||
+      lower.startsWith('en') ||
       lower.includes('ethernet'));
 
   const kind: NetworkInterfaceDiagnostic['kind'] = isHotspot
@@ -75,7 +157,13 @@ export function classifyInterface(raw: RawInterfaceInput): NetworkInterfaceDiagn
     if (speed !== null && speed > 0) {
       estimatedMbps = speed;
       band = speed >= 300 ? '5ghz' : '2.4ghz';
-    } else if (lower.includes('5g') || lower.includes('ax') || lower.includes('ac') || isHotspot) {
+    } else if (
+      lower.includes('5g') ||
+      lower.includes('ax') ||
+      lower.includes('ac') ||
+      isHotspot ||
+      isMacPrimaryWifi
+    ) {
       band = '5ghz';
       estimatedMbps = 433;
     } else {
@@ -104,12 +192,27 @@ export function buildNetworkDiagnosticSummary(
   hostname: string,
   platform: string
 ): NetworkDiagnosticSummary {
-  const candidates = rawInterfaces
-    .filter((iface) => !iface.internal && (iface.family === 'IPv4' || iface.family === 4))
-    .map(classifyInterface);
+  const externalIpv4 = rawInterfaces.filter(
+    (iface) =>
+      !iface.internal &&
+      (iface.family === 'IPv4' || iface.family === 4) &&
+      !isLoopbackHostname(iface.address)
+  );
 
-  const privateCandidates = candidates.filter((c) => isPrivateIPv4(c.address));
-  const pool = privateCandidates.length > 0 ? privateCandidates : candidates;
+  const physicalCandidates = externalIpv4
+    .filter((iface) => !isVirtualInterfaceName(iface.name))
+    .map((iface) => classifyInterface(iface, platform));
+
+  const privatePhysical = physicalCandidates.filter((c) => isPrivateIPv4(c.address));
+  const nonApipaPhysical = physicalCandidates.filter((c) => !isLinkLocalIPv4(c.address));
+
+  // Prefer real private LAN/Hotspot IPs first; fall back to non-APIPA physical, then any non-virtual IPv4
+  const pool =
+    privatePhysical.length > 0
+      ? privatePhysical
+      : nonApipaPhysical.length > 0
+        ? nonApipaPhysical
+        : physicalCandidates;
 
   // Prefer hotspot -> 5GHz Wi-Fi -> Ethernet -> 2.4GHz Wi-Fi -> any
   const rank = (iface: NetworkInterfaceDiagnostic): number => {
@@ -124,14 +227,19 @@ export function buildNetworkDiagnosticSummary(
   const primary = sorted[0];
 
   const primaryIp = primary?.address ?? '127.0.0.1';
-  const band: WifiBandType = primary?.band ?? '2.4ghz';
+  const hasReachableLan = Boolean(primary && !isLinkLocalIPv4(primary.address));
+  const band: WifiBandType = primary?.band ?? 'unknown';
   const p2pReinforced = band === '2.4ghz' || band === 'unknown';
 
   let headline = 'Bande 2,4 GHz détectée : Mode P2P renforcé activé';
   let recommendation =
     'Le Wi-Fi 2,4 GHz sature vite avec 20 à 30 élèves. Le découpage par chunks et le relais WebRTC entre élèves sont automatiquement priorisés pour soulager votre carte réseau.';
 
-  if (band === '5ghz') {
+  if (!hasReachableLan) {
+    headline = 'Aucun réseau Wi-Fi / LAN actif détecté (mode local uniquement)';
+    recommendation =
+      'Cet ordinateur n’a pas encore d’adresse réseau locale (192.168.x.x / 10.x.x.x). Activez un Point d’accès (sur ce PC ou sur un smartphone même sans données mobiles / sans internet) ou branchez un routeur de poche, puis actualisez le réseau.';
+  } else if (band === '5ghz') {
     headline = 'Bande 5 GHz détectée : Vitesse optimale';
     recommendation =
       'Votre interface supporte le haut débit local. Les premiers chunks sont servis rapidement puis amplifiés par l’essaim P2P WebRTC entre les postes élèves.';
@@ -145,6 +253,7 @@ export function buildNetworkDiagnosticSummary(
     primaryIp,
     port,
     hubUrl: `http://${primaryIp}:${port}`,
+    hasReachableLan,
     band,
     headline,
     recommendation,

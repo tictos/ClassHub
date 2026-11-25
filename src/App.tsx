@@ -392,13 +392,60 @@ export default function App() {
     if (!session) return;
     const res = await fetch('/api/host/hotspot/refresh', {
       method: 'POST',
-      headers: { Authorization: `Bearer ${session.token}` },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${session.token}`,
+      },
+      body: JSON.stringify({ originHint: window.location.origin }),
     });
     if (!res.ok) return;
     const data = await res.json();
     if (data.hotspot) setHotspot(data.hotspot as HotspotShareState);
     if (data.diagnostic) setDiagnostic(data.diagnostic as NetworkDiagnosticSummary);
+    if (data.joinUrl) setJoinUrl(data.joinUrl);
+    if (data.qrDataUrl) {
+      setSession((prev) => (prev ? { ...prev, qrDataUrl: data.qrDataUrl } : prev));
+    }
   };
+
+  const handleRefreshNetwork = useCallback(
+    async (preferredIp?: string) => {
+      if (!session || session.role !== 'host') return;
+      try {
+        const res = await fetch('/api/host/network/refresh', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${session.token}`,
+          },
+          body: JSON.stringify({
+            originHint: window.location.origin,
+            preferredIp,
+          }),
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data.diagnostic) setDiagnostic(data.diagnostic as NetworkDiagnosticSummary);
+        if (data.hotspot) setHotspot(data.hotspot as HotspotShareState);
+        if (data.joinUrl) setJoinUrl(data.joinUrl);
+        if (data.qrDataUrl) {
+          setSession((prev) => (prev ? { ...prev, qrDataUrl: data.qrDataUrl } : prev));
+        }
+      } catch {
+        // Ignore transient offline errors during polling
+      }
+    },
+    [session]
+  );
+
+  // Auto-detect when an offline Host connects to a Wi-Fi / Phone Hotspot / Pocket Router
+  useEffect(() => {
+    if (session?.role !== 'host' || diagnostic?.hasReachableLan !== false) return;
+    const timer = setInterval(() => {
+      void handleRefreshNetwork();
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [session?.role, diagnostic?.hasReachableLan, handleRefreshNetwork]);
 
   const handleGenerateWifiQr = async (ssid: string, password: string) => {
     if (!session) return;
@@ -566,6 +613,7 @@ export default function App() {
             onRegeneratePins={handleRegeneratePins}
             onToggleOpenAccess={handleToggleOpenAccess}
             onRefreshHotspot={handleRefreshHotspot}
+            onRefreshNetwork={handleRefreshNetwork}
             onGenerateWifiQr={handleGenerateWifiQr}
             onPurgeSession={handlePurgeSession}
             onFileUploaded={handleFileUploaded}
