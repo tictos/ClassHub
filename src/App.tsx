@@ -29,7 +29,7 @@ const EMPTY_TELEMETRY: SwarmTelemetry = {
   bytesSharedByPeers: 0,
   bandwidthSavedPercent: 0,
   diskUsedBytes: 0,
-  diskLimitBytes: 4 * 1024 * 1024 * 1024,
+  diskLimitBytes: 50 * 1024 * 1024 * 1024,
   peers: [],
   activeLinks: [],
 };

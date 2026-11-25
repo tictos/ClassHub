@@ -146,14 +146,21 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 <span>{getOSLabel(file.targetOs)}</span>
                 <span aria-hidden="true">·</span>
                 <span className="font-mono tabular-nums">{formatBytes(file.size)}</span>
-                {file.isChunkedP2P && (
+                {file.isChunkedP2P ? (
                   <>
                     <span aria-hidden="true">·</span>
                     <span className="font-mono tabular-nums">
                       {file.totalChunks} chunks P2P
                     </span>
                   </>
-                )}
+                ) : file.size > 500 * 1024 * 1024 ? (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums">
+                      Flux direct HTTP Range (reprise auto)
+                    </span>
+                  </>
+                ) : null}
               </div>
             </div>
           </div>
@@ -195,7 +202,9 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                     : progress.status === 'seeding'
                       ? `Terminé (${formatSpeed(progress.speedBytesPerSec)}) · En partage P2P pour la classe`
                       : progress.status === 'completed'
-                        ? `Téléchargement terminé (${formatSpeed(progress.speedBytesPerSec)})`
+                        ? !file.isChunkedP2P && file.size > 20 * 1024 * 1024
+                          ? 'Téléchargement lancé dans votre navigateur (flux direct HTTP Range · reprise prise en charge)'
+                          : `Téléchargement terminé (${formatSpeed(progress.speedBytesPerSec)})`
                         : progress.connectedPeersCount > 0 && progress.mode === 'hybrid_p2p'
                           ? `Téléchargement à ${formatSpeed(progress.speedBytesPerSec)} via ${progress.connectedPeersCount} pair(s) en classe`
                           : progress.mode === 'http_fallback'

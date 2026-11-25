@@ -11,7 +11,11 @@ import type {
   UserRole,
 } from '../src/types/mesh.ts';
 import { AuthStore, type AuthSessionRecord } from './authStore.ts';
-import { FileStore, MAX_STORAGE_BYTES, sanitizeDownloadFilename } from './fileStore.ts';
+import {
+  FileStore,
+  MAX_SINGLE_FILE_BYTES,
+  sanitizeDownloadFilename,
+} from './fileStore.ts';
 import { HotspotManager } from './hotspotManager.ts';
 import { inspectHostNetwork, resolveShareableBaseUrl } from './networkDiagnostic.ts';
 import { SwarmCoordinator } from './swarmCoordinator.ts';
@@ -52,6 +56,9 @@ export interface HubInstance {
 export function createHubServer(port: number): HubInstance {
   const app = express();
   const httpServer = http.createServer(app);
+  // Allow multi-gigabyte local LAN uploads and downloads (5 Go, 7 Go, 20 Go+) without Node's 5-min request timeout
+  httpServer.requestTimeout = 0;
+  httpServer.headersTimeout = 60_000;
 
   // Local LAN Socket.io signaling server (strictly local, no external dependency)
   const io = new SocketIOServer(httpServer, {
@@ -105,13 +112,13 @@ export function createHubServer(port: number): HubInstance {
     socket.emit('hub:lock-changed', getHubLockPayload());
   });
 
-  const incomingDir = path.join(fileStore.baseDir, 'incoming');
+  const incomingDir = fileStore.incomingDir;
   fs.mkdirSync(incomingDir, { recursive: true });
 
   const uploadResource = multer({
     dest: incomingDir,
     limits: {
-      fileSize: 2 * 1024 * 1024 * 1024, // 2 Go max per software package
+      fileSize: MAX_SINGLE_FILE_BYTES, // Up to 50 Go per file (bounded by real disk space)
       files: 1,
     },
   });
@@ -147,7 +154,10 @@ export function createHubServer(port: number): HubInstance {
   }
 
   function broadcastTelemetry(): void {
-    const telemetry = swarm.getTelemetry(fileStore.getDiskUsedBytes(), MAX_STORAGE_BYTES);
+    const telemetry = swarm.getTelemetry(
+      fileStore.getDiskUsedBytes(),
+      fileStore.getEffectiveStorageLimitBytes()
+    );
     io.to('classroom').emit('swarm:telemetry', telemetry);
   }
 
@@ -182,7 +192,10 @@ export function createHubServer(port: number): HubInstance {
   // --- Public Hub Status (non-sensitive network diagnostic & host lock status) ---
   app.get('/api/hub/status', (_req, res) => {
     const diagnostic = inspectHostNetwork(port);
-    const telemetry = swarm.getTelemetry(fileStore.getDiskUsedBytes(), MAX_STORAGE_BYTES);
+    const telemetry = swarm.getTelemetry(
+      fileStore.getDiskUsedBytes(),
+      fileStore.getEffectiveStorageLimitBytes()
+    );
     res.json({
       diagnostic,
       hubLock: getHubLockPayload(),
@@ -244,7 +257,10 @@ export function createHubServer(port: number): HubInstance {
         hubLock,
         files: fileStore.listFiles(),
         dropbox: fileStore.getDropboxState(),
-        telemetry: swarm.getTelemetry(fileStore.getDiskUsedBytes(), MAX_STORAGE_BYTES),
+        telemetry: swarm.getTelemetry(
+          fileStore.getDiskUsedBytes(),
+          fileStore.getEffectiveStorageLimitBytes()
+        ),
       });
     } catch (error) {
       console.error('[ClassMesh] /api/host/claim error:', error);
@@ -394,7 +410,10 @@ export function createHubServer(port: number): HubInstance {
       diagnostic: inspectHostNetwork(port),
       files: fileStore.listFiles(),
       dropbox: fileStore.getDropboxState(),
-      telemetry: swarm.getTelemetry(fileStore.getDiskUsedBytes(), MAX_STORAGE_BYTES),
+      telemetry: swarm.getTelemetry(
+        fileStore.getDiskUsedBytes(),
+        fileStore.getEffectiveStorageLimitBytes()
+      ),
     });
   });
 
@@ -435,7 +454,10 @@ export function createHubServer(port: number): HubInstance {
       files: fileStore.listFiles(),
       dropbox: fileStore.getDropboxState(),
       submissions: session.role === 'teacher' ? fileStore.listSubmissions() : undefined,
-      telemetry: swarm.getTelemetry(fileStore.getDiskUsedBytes(), MAX_STORAGE_BYTES),
+      telemetry: swarm.getTelemetry(
+        fileStore.getDiskUsedBytes(),
+        fileStore.getEffectiveStorageLimitBytes()
+      ),
     });
   });
 
@@ -468,7 +490,10 @@ export function createHubServer(port: number): HubInstance {
       ok: true,
       files: [],
       dropbox: fileStore.getDropboxState(),
-      telemetry: swarm.getTelemetry(fileStore.getDiskUsedBytes(), MAX_STORAGE_BYTES),
+      telemetry: swarm.getTelemetry(
+        fileStore.getDiskUsedBytes(),
+        fileStore.getEffectiveStorageLimitBytes()
+      ),
     });
   });
 
@@ -477,12 +502,112 @@ export function createHubServer(port: number): HubInstance {
     res.json({ files: fileStore.listFiles() });
   });
 
-  // --- Teacher / Host: Upload Course Material or Heavy Software ---
-  app.post(
-    '/api/files',
+  // --- Teacher / Host: Chunked Streaming Upload for Multi-GB Files (5 Go, 7 Go, 20 Go+) ---
+  app.post('/api/files/upload/init', requireRoles('host', 'teacher'), (req, res) => {
+    const originalName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const size = Number(req.body?.size);
+    const mimeType =
+      typeof req.body?.mimeType === 'string' ? req.body.mimeType : 'application/octet-stream';
+    const targetOsRaw = typeof req.body?.targetOs === 'string' ? (req.body.targetOs as TargetOS) : 'all';
+    const categoryRaw =
+      typeof req.body?.category === 'string' ? (req.body.category as ResourceCategory) : 'course';
+
+    if (!originalName) {
+      res.status(400).json({ error: 'Nom de fichier manquant.' });
+      return;
+    }
+
+    const targetOs: TargetOS = VALID_OS.has(targetOsRaw) ? targetOsRaw : 'all';
+    const category: ResourceCategory = VALID_CATEGORIES.has(categoryRaw) ? categoryRaw : 'course';
+
+    const init = fileStore.initChunkedUpload({
+      ownerPeerId: req.meshSession!.peerId,
+      originalName,
+      size,
+      mimeType,
+      category,
+      targetOs,
+      uploadedBy: req.meshSession?.displayName ?? 'Hôte',
+    });
+
+    if (!init.ok) {
+      res.status(init.status).json({ error: init.error });
+      return;
+    }
+
+    res.status(201).json({
+      uploadId: init.uploadId,
+      chunkSize: init.chunkSize,
+    });
+  });
+
+  app.put(
+    '/api/files/upload/:uploadId/chunk',
     requireRoles('host', 'teacher'),
-    uploadResource.single('file'),
-    (req, res) => {
+    express.raw({ type: 'application/octet-stream', limit: '32mb' }),
+    async (req, res) => {
+      const uploadId = String(req.params.uploadId || '');
+      const offsetHeader = req.headers['x-upload-offset'];
+      const offset = Number(Array.isArray(offsetHeader) ? offsetHeader[0] : offsetHeader);
+      const body = req.body;
+
+      if (!Buffer.isBuffer(body)) {
+        res.status(400).json({ error: 'Bloc binaire invalide.' });
+        return;
+      }
+
+      const result = await fileStore.appendUploadChunk(
+        uploadId,
+        req.meshSession!.peerId,
+        offset,
+        body
+      );
+      if (!result.ok) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+
+      res.json({ ok: true, receivedBytes: result.receivedBytes });
+    }
+  );
+
+  app.post('/api/files/upload/:uploadId/complete', requireRoles('host', 'teacher'), (req, res) => {
+    const uploadId = String(req.params.uploadId || '');
+    const result = fileStore.completeChunkedUpload(uploadId, req.meshSession!.peerId);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+
+    broadcastCatalog();
+    broadcastTelemetry();
+    res.status(201).json({ file: result.meta });
+  });
+
+  app.delete('/api/files/upload/:uploadId', requireRoles('host', 'teacher'), (req, res) => {
+    const uploadId = String(req.params.uploadId || '');
+    fileStore.abortChunkedUpload(uploadId, req.meshSession!.peerId);
+    res.json({ ok: true });
+  });
+
+  // --- Teacher / Host: Direct Single-POST Upload (Small/Medium Files) ---
+  app.post('/api/files', requireRoles('host', 'teacher'), (req, res) => {
+    uploadResource.single('file')(req, res, (uploadErr) => {
+      if (uploadErr) {
+        if (uploadErr instanceof multer.MulterError) {
+          if (uploadErr.code === 'LIMIT_FILE_SIZE') {
+            res.status(413).json({
+              error: 'Fichier trop volumineux pour la limite configurée du Hub.',
+            });
+            return;
+          }
+          res.status(400).json({ error: `Erreur de transfert (${uploadErr.code}).` });
+          return;
+        }
+        res.status(500).json({ error: 'Erreur lors de la réception du fichier sur le Hub.' });
+        return;
+      }
+
       const uploaded = req.file;
       if (!uploaded) {
         res.status(400).json({ error: 'Aucun fichier sélectionné pour le transfert.' });
@@ -497,11 +622,10 @@ export function createHubServer(port: number): HubInstance {
         const targetOs: TargetOS = VALID_OS.has(targetOsRaw) ? targetOsRaw : 'all';
         const category: ResourceCategory = VALID_CATEGORIES.has(categoryRaw) ? categoryRaw : 'course';
 
-        if (fileStore.getDiskUsedBytes() + uploaded.size > MAX_STORAGE_BYTES) {
+        const capacity = fileStore.checkStorageCapacity(uploaded.size);
+        if (!capacity.ok) {
           fs.unlinkSync(uploaded.path);
-          res.status(413).json({
-            error: 'Espace disque temporaire insuffisant (limite 4 Go). Purgez des fichiers avant de publier.',
-          });
+          res.status(capacity.status).json({ error: capacity.error });
           return;
         }
 
@@ -525,8 +649,8 @@ export function createHubServer(port: number): HubInstance {
         console.error('[ClassMesh] Upload error:', error);
         res.status(500).json({ error: 'Erreur lors de l’enregistrement du fichier sur le Hub.' });
       }
-    }
-  );
+    });
+  });
 
   // --- Teacher / Host: Delete Resource ---
   app.delete('/api/files/:id', requireRoles('host', 'teacher'), (req, res) => {
@@ -615,6 +739,7 @@ export function createHubServer(port: number): HubInstance {
       broadcastTelemetry();
 
       const stream = fs.createReadStream(record.diskPath, { start, end });
+      res.on('close', () => stream.destroy());
       stream.on('error', () => {
         if (!res.headersSent) res.status(500).end();
       });
@@ -630,6 +755,7 @@ export function createHubServer(port: number): HubInstance {
     broadcastTelemetry();
 
     const stream = fs.createReadStream(record.diskPath);
+    res.on('close', () => stream.destroy());
     stream.on('error', () => {
       if (!res.headersSent) res.status(500).end();
     });

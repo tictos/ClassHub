@@ -42,24 +42,25 @@ const GUIDE_DATA: Record<
   },
   macos: {
     label: 'macOS',
-    subtitle: 'Partage Wi-Fi 100 % hors-ligne sans box via Pont Thunderbolt → Wi-Fi (192.168.2.1)',
-    capacity: '15–20 appareils en 5 GHz',
+    subtitle: 'macOS exige une source active pour diffuser un Wi-Fi — 2 méthodes 100 % hors-ligne',
+    capacity: '10–20 appareils en 5 GHz (ou 30+ via routeur)',
     steps: [
       {
-        title: 'Partager « Pont Thunderbolt » vers « Wi-Fi » (sans box ni câble)',
+        title: 'Méthode la plus simple : Hotspot smartphone (données mobiles coupées)',
         detail:
-          'Ouvrez Réglages Système → Général → Partage → Partage Internet (bouton ⓘ). Choisissez « Partager votre connexion depuis : Pont Thunderbolt » (ou Ethernet USB, même sans câble branché) et cochez « Aux appareils utilisant : Wi-Fi ».',
-        tip: 'Astuce hors-ligne : aucun câble ni connexion internet n’est nécessaire, macOS crée un vrai réseau Wi-Fi local (bridge100 · 192.168.2.1).',
+          'Coupez les données mobiles (4G/5G) sur un smartphone (Android fonctionne même sans carte SIM), activez son Partage de connexion Wi-Fi, puis connectez ce Mac Hôte et les élèves à ce Wi-Fi.',
+        tip: '0 Mo d’internet consommé : le téléphone sert uniquement de pont Wi-Fi local entre le Mac et la classe.',
       },
       {
-        title: 'Nommer le réseau et choisir un canal 5 GHz',
+        title: 'Faire diffuser le Wi-Fi par le Mac (avec câble USB actif)',
         detail:
-          'Cliquez sur Options Wi-Fi…, nommez le réseau ClassMesh-Hub, choisissez Sécurité WPA2/WPA3 avec un mot de passe simple et un canal 5 GHz (36, 40, 44 ou 48), puis activez Partage Internet.',
+          'Apple empêche Partage Internet de diffuser un Wi-Fi si la source n’a pas de câble actif (Pont Thunderbolt vide reste invisible). Branchez un téléphone en USB (partage USB activé, même sans internet) puis activez Réglages Système → Général → Partage → Partage Internet vers Wi-Fi.',
+        tip: 'Une fois le lien USB actif, macOS crée immédiatement bridge100 (192.168.2.1) et diffuse le Wi-Fi.',
       },
       {
-        title: 'Récupérer automatiquement l’adresse 192.168.2.1',
+        title: 'Détection automatique de l’adresse locale',
         detail:
-          'ClassMesh détecte automatiquement bridge100 (192.168.2.1) en quelques secondes et met à jour le QR Code pour que les élèves accèdent directement aux fichiers.',
+          'Dès que le Mac obtient son IP locale sur le Hotspot du téléphone ou sur bridge100, ClassMesh met à jour automatiquement l’adresse et le QR Code pour tous les élèves.',
       },
     ],
   },

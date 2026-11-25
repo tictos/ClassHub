@@ -48,8 +48,8 @@ export function classifyHotspotCapability(
 }
 
 /**
- * Detects whether macOS Internet Sharing (`bridge100`, 192.168.2.x) is already active,
- * which works 100% offline without a Wi-Fi box when sharing Thunderbolt Bridge -> Wi-Fi.
+ * Detects whether macOS Internet Sharing (`bridge100`, 192.168.2.x) is already active
+ * (e.g. when sharing an active USB-tethered phone or Ethernet link to Wi-Fi).
  */
 export function detectActiveMacHotspot(diagnostic: NetworkDiagnosticSummary): string | null {
   if (diagnostic.platform !== 'darwin') return null;
@@ -163,8 +163,8 @@ export class HotspotManager {
    * - Windows 10/11: Spawns WinRT WiFiDirectAdvertisementPublisher (Legacy WPA2 AP, works 100% offline!),
    *   falling back to Mobile Hotspot if needed.
    * - Linux: Creates a standalone NetworkManager Hotspot (`nmcli device wifi hotspot`), works 100% offline!
-   * - macOS: Auto-detects active offline `bridge100` (192.168.2.1), or offers 1-click System Settings launch
-   *   with the 2-click Thunderbolt Bridge -> Wi-Fi offline hotspot guide (since Apple SIP blocks silent AP creation).
+   * - macOS: Auto-detects active `bridge100` (192.168.2.1) when an active USB/Ethernet link is shared
+   *   to Wi-Fi, or explains real 100% offline options (smartphone Hotspot with mobile data OFF, or USB source).
    */
   async autoShareOnHostStart(diagnostic: NetworkDiagnosticSummary): Promise<HotspotShareState> {
     const platform = process.platform;
@@ -229,8 +229,8 @@ export class HotspotManager {
         password: null,
         bandHint,
         message: diagnostic.hasReachableLan
-          ? `Hub accessible sur le réseau local (${diagnostic.hubUrl}). Pour créer un Wi-Fi autonome depuis ce Mac sans box, cliquez sur « Ouvrir Partage macOS » → Partage Internet → depuis Pont Thunderbolt vers Wi-Fi.`
-          : 'Sur macOS, Apple impose une validation dans Réglages Système pour diffuser un Wi-Fi sans box. Cliquez sur « Ouvrir Partage macOS » → Partage Internet → partager « Pont Thunderbolt » vers « Wi-Fi » (aucun câble ni internet requis !).',
+          ? `Hub accessible sur le réseau local (${diagnostic.hubUrl}). Tous les appareils connectés au même Wi-Fi ou Hotspot peuvent télécharger directement sans internet.`
+          : 'Sur macOS, Apple n’émet pas de Wi-Fi dans Partage Internet sans interface source active (Pont Thunderbolt seul reste invisible). Solution la plus simple 100 % hors-ligne : activez le Partage de connexion d’un smartphone (données mobiles coupées = 0 Mo utilisé) et connectez ce Mac + les élèves dessus, ou branchez un téléphone en USB au Mac avant d’activer Partage Internet → Wi-Fi.',
         canAutoToggle: false,
         canOpenOsSettings: true,
         startedByApp: false,
@@ -486,7 +486,7 @@ export class HotspotManager {
         return {
           ok: true,
           message:
-            'Réglages Partage macOS ouverts : activez Partage Internet depuis « Pont Thunderbolt » vers « Wi-Fi » (sans box ni internet).',
+            'Réglages Partage macOS ouverts : Partage Internet → Wi-Fi ne diffuse un réseau que si l’interface source a un lien actif (ex. téléphone branché en USB ou Ethernet). Sans câble, utilisez le Hotspot d’un smartphone avec données mobiles coupées (100 % hors-ligne).',
         };
       }
       if (platform === 'win32') {

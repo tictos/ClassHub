@@ -544,8 +544,28 @@ export class HybridTransferEngine {
     };
 
     try {
-      // Direct HTTP Range stream for small files (< 512 Ko)
+      // Direct HTTP Range stream for small files (< 512 Ko) OR ultra-heavy files (> 500 Mo)
       if (!file.isChunkedP2P) {
+        // Ultra-heavy files (> 20 Mo direct): stream straight to disk via browser download manager (0 RAM buffering, pause/resume via RFC 7233 Range)
+        if (file.size > 20 * 1024 * 1024) {
+          const streamUrl = `/api/files/${encodeURIComponent(file.id)}/stream?token=${encodeURIComponent(this.token)}`;
+          const a = document.createElement('a');
+          a.href = streamUrl;
+          a.download = file.name;
+          a.rel = 'noopener';
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+
+          state.bytesReceived = file.size;
+          state.bytesFromHost = file.size;
+          state.completedChunks = 1;
+          state.downloadUrl = streamUrl;
+          state.status = 'completed';
+          this.emitProgress(state);
+          return;
+        }
+
         const res = await fetch(`/api/files/${encodeURIComponent(file.id)}/stream`, {
           headers: { Authorization: `Bearer ${this.token}` },
         });

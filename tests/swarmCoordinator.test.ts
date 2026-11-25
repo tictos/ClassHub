@@ -27,6 +27,12 @@ test('computeChunkGeometry splits medium files (>=512 Ko) into 256 Ko chunks and
   const tiny = computeChunkGeometry(120 * 1024);
   assert.equal(tiny.isChunkedP2P, false);
   assert.equal(tiny.totalChunks, 1);
+
+  const iso7GB = 7 * 1024 * 1024 * 1024;
+  const ultraHeavy = computeChunkGeometry(iso7GB);
+  assert.equal(ultraHeavy.isChunkedP2P, false);
+  assert.equal(ultraHeavy.totalChunks, 1);
+  assert.equal(ultraHeavy.chunkSize, iso7GB);
 });
 
 test('SwarmCoordinator assigns disjoint initial chunks to consecutive students and exposes peer chunks', () => {

@@ -11,7 +11,24 @@ import type {
 } from '../src/types/mesh.ts';
 import { computeChunkGeometry } from './swarmCoordinator.ts';
 
-export const MAX_STORAGE_BYTES = 4 * 1024 * 1024 * 1024; // 4 Go temporary classroom quota
+const ENV_MAX_GB = Number.parseFloat(process.env.CLASSMESH_MAX_STORAGE_GB || '');
+export const MAX_STORAGE_BYTES =
+  Number.isFinite(ENV_MAX_GB) && ENV_MAX_GB >= 1
+    ? Math.round(ENV_MAX_GB * 1024 * 1024 * 1024)
+    : 50 * 1024 * 1024 * 1024; // 50 Go default temporary classroom quota
+export const MAX_SINGLE_FILE_BYTES = MAX_STORAGE_BYTES;
+export const UPLOAD_CHUNK_BYTES = 16 * 1024 * 1024; // 16 Mo chunks for multi-GB streaming uploads
+const DISK_SAFETY_RESERVE_BYTES = 512 * 1024 * 1024; // Keep at least 512 Mo free on Host OS disk
+
+function formatSizeFr(bytes: number): string {
+  if (bytes >= 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(1).replace('.', ',')} Go`;
+  }
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(0)} Mo`;
+  }
+  return `${Math.max(1, Math.round(bytes / 1024))} Ko`;
+}
 
 export function sanitizeDownloadFilename(name: string): string {
   const base = path.basename(name).replace(/[\r\n"\\/:*?<>|]/g, '_').trim();
@@ -28,13 +45,30 @@ interface StoredHomeworkRecord {
   diskPath: string;
 }
 
+interface ChunkedUploadSession {
+  uploadId: string;
+  ownerPeerId: string;
+  tempPath: string;
+  originalName: string;
+  size: number;
+  mimeType: string;
+  category: ResourceCategory;
+  targetOs: TargetOS;
+  uploadedBy: string;
+  receivedBytes: number;
+  writing: boolean;
+  createdAt: number;
+}
+
 export class FileStore {
   readonly baseDir: string;
+  readonly incomingDir: string;
   readonly filesDir: string;
   readonly homeworkDir: string;
 
   private files = new Map<string, StoredFileRecord>();
   private submissions = new Map<string, StoredHomeworkRecord>();
+  private activeUploads = new Map<string, ChunkedUploadSession>();
   private dropbox: DropboxState = {
     isOpen: false,
     title: 'TP — Compte-rendu Réseaux Locaux',
@@ -46,12 +80,14 @@ export class FileStore {
     this.baseDir = path.resolve(
       customBaseDir || process.env.CLASSMESH_STORAGE_DIR || path.join(os.tmpdir(), 'classmesh-p2p-session')
     );
+    this.incomingDir = path.join(this.baseDir, 'incoming');
     this.filesDir = path.join(this.baseDir, 'resources');
     this.homeworkDir = path.join(this.baseDir, 'homework');
     this.ensureDirectories();
   }
 
   private ensureDirectories(): void {
+    fs.mkdirSync(this.incomingDir, { recursive: true });
     fs.mkdirSync(this.filesDir, { recursive: true });
     fs.mkdirSync(this.homeworkDir, { recursive: true });
   }
@@ -215,6 +251,220 @@ export class FileStore {
     return meta;
   }
 
+  getAvailableDiskBytes(): number | null {
+    try {
+      const stats = fs.statfsSync(this.baseDir);
+      const free = Number(stats.bavail) * Number(stats.bsize);
+      return Number.isFinite(free) && free >= 0 ? free : null;
+    } catch {
+      return null;
+    }
+  }
+
+  getEffectiveStorageLimitBytes(): number {
+    const used = this.getDiskUsedBytes();
+    const free = this.getAvailableDiskBytes();
+    if (free === null) {
+      return MAX_STORAGE_BYTES;
+    }
+    const usableOnDisk = Math.max(used, used + Math.max(0, free - DISK_SAFETY_RESERVE_BYTES));
+    return Math.min(MAX_STORAGE_BYTES, usableOnDisk);
+  }
+
+  private getInFlightReservedBytes(): number {
+    let reserved = 0;
+    for (const upload of this.activeUploads.values()) {
+      reserved += Math.max(0, upload.size - upload.receivedBytes);
+    }
+    return reserved;
+  }
+
+  checkStorageCapacity(incomingSize: number): { ok: true } | { ok: false; status: number; error: string } {
+    if (!Number.isFinite(incomingSize) || incomingSize < 0) {
+      return { ok: false, status: 400, error: 'Taille de fichier invalide.' };
+    }
+    if (incomingSize > MAX_SINGLE_FILE_BYTES) {
+      return {
+        ok: false,
+        status: 413,
+        error: `Fichier trop volumineux (${formatSizeFr(incomingSize)}). La limite par session est de ${formatSizeFr(MAX_SINGLE_FILE_BYTES)}.`,
+      };
+    }
+
+    const used = this.getDiskUsedBytes();
+    const reserved = this.getInFlightReservedBytes();
+    if (used + reserved + incomingSize > MAX_STORAGE_BYTES) {
+      const remaining = Math.max(0, MAX_STORAGE_BYTES - used - reserved);
+      return {
+        ok: false,
+        status: 413,
+        error: `Quota temporaire de session atteint (${formatSizeFr(remaining)} disponibles sur ${formatSizeFr(MAX_STORAGE_BYTES)}). Retirez d’anciens fichiers avant d’ajouter celui-ci.`,
+      };
+    }
+
+    const freeDisk = this.getAvailableDiskBytes();
+    if (freeDisk !== null && incomingSize + DISK_SAFETY_RESERVE_BYTES > freeDisk) {
+      const usableFree = Math.max(0, freeDisk - DISK_SAFETY_RESERVE_BYTES);
+      return {
+        ok: false,
+        status: 507,
+        error: `Espace disque libre insuffisant sur cet ordinateur (${formatSizeFr(usableFree)} utilisables pour un fichier de ${formatSizeFr(incomingSize)}). Libérez de l’espace ou purgez la session.`,
+      };
+    }
+
+    return { ok: true };
+  }
+
+  initChunkedUpload(input: {
+    ownerPeerId: string;
+    originalName: string;
+    size: number;
+    mimeType: string;
+    category: ResourceCategory;
+    targetOs: TargetOS;
+    uploadedBy: string;
+  }): { ok: true; uploadId: string; chunkSize: number } | { ok: false; status: number; error: string } {
+    const cap = this.checkStorageCapacity(input.size);
+    if (!cap.ok) return cap;
+
+    const uploadId = crypto.randomUUID();
+    const tempPath = this.assertConfined(path.join(this.incomingDir, `${uploadId}.part`), this.incomingDir);
+    fs.writeFileSync(tempPath, Buffer.alloc(0));
+
+    this.activeUploads.set(uploadId, {
+      uploadId,
+      ownerPeerId: input.ownerPeerId,
+      tempPath,
+      originalName: input.originalName,
+      size: input.size,
+      mimeType: input.mimeType || 'application/octet-stream',
+      category: input.category,
+      targetOs: input.targetOs,
+      uploadedBy: input.uploadedBy,
+      receivedBytes: 0,
+      writing: false,
+      createdAt: Date.now(),
+    });
+
+    return { ok: true, uploadId, chunkSize: UPLOAD_CHUNK_BYTES };
+  }
+
+  async appendUploadChunk(
+    uploadId: string,
+    ownerPeerId: string,
+    expectedOffset: number,
+    chunkBuffer: Buffer
+  ): Promise<{ ok: true; receivedBytes: number } | { ok: false; status: number; error: string }> {
+    const session = this.activeUploads.get(uploadId);
+    if (!session) {
+      return { ok: false, status: 404, error: 'Session de transfert introuvable ou annulée.' };
+    }
+    if (session.ownerPeerId !== ownerPeerId) {
+      return { ok: false, status: 403, error: 'Transfert réservé à la session qui l’a démarré.' };
+    }
+    if (session.writing) {
+      return { ok: false, status: 409, error: 'Un bloc est déjà en cours d’écriture.' };
+    }
+    if (!Number.isInteger(expectedOffset) || expectedOffset !== session.receivedBytes) {
+      return {
+        ok: false,
+        status: 409,
+        error: `Décalage de bloc incohérent (attendu ${session.receivedBytes}, reçu ${expectedOffset}).`,
+      };
+    }
+    if (session.receivedBytes + chunkBuffer.length > session.size) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Le bloc dépasse la taille annoncée du fichier.',
+      };
+    }
+
+    session.writing = true;
+    try {
+      const fh = await fs.promises.open(session.tempPath, 'r+');
+      try {
+        await fh.write(chunkBuffer, 0, chunkBuffer.length, expectedOffset);
+      } finally {
+        await fh.close();
+      }
+      session.receivedBytes += chunkBuffer.length;
+      return { ok: true, receivedBytes: session.receivedBytes };
+    } catch {
+      this.abortChunkedUpload(uploadId);
+      return {
+        ok: false,
+        status: 500,
+        error: 'Erreur d’écriture sur le disque temporaire (vérifiez l’espace disque libre).',
+      };
+    } finally {
+      session.writing = false;
+    }
+  }
+
+  completeChunkedUpload(
+    uploadId: string,
+    ownerPeerId: string
+  ): { ok: true; meta: SharedFileMeta } | { ok: false; status: number; error: string } {
+    const session = this.activeUploads.get(uploadId);
+    if (!session) {
+      return { ok: false, status: 404, error: 'Session de transfert introuvable.' };
+    }
+    if (session.ownerPeerId !== ownerPeerId) {
+      return { ok: false, status: 403, error: 'Transfert réservé à la session qui l’a démarré.' };
+    }
+    if (session.receivedBytes !== session.size) {
+      return {
+        ok: false,
+        status: 400,
+        error: `Transfert incomplet (${formatSizeFr(session.receivedBytes)} reçus sur ${formatSizeFr(session.size)}).`,
+      };
+    }
+
+    this.activeUploads.delete(uploadId);
+    try {
+      const actualSize = fs.statSync(session.tempPath).size;
+      if (actualSize !== session.size) {
+        if (fs.existsSync(session.tempPath)) fs.unlinkSync(session.tempPath);
+        return { ok: false, status: 400, error: 'Taille finale du fichier incohérente sur disque.' };
+      }
+
+      const meta = this.registerUploadedFile({
+        tempFilePath: session.tempPath,
+        originalName: session.originalName,
+        size: session.size,
+        mimeType: session.mimeType,
+        category: session.category,
+        targetOs: session.targetOs,
+        uploadedBy: session.uploadedBy,
+      });
+      return { ok: true, meta };
+    } catch {
+      if (fs.existsSync(session.tempPath)) {
+        try {
+          fs.unlinkSync(session.tempPath);
+        } catch {
+          // ignore
+        }
+      }
+      return { ok: false, status: 500, error: 'Erreur lors de la finalisation du fichier sur le Hub.' };
+    }
+  }
+
+  abortChunkedUpload(uploadId: string, ownerPeerId?: string): boolean {
+    const session = this.activeUploads.get(uploadId);
+    if (!session) return false;
+    if (ownerPeerId && session.ownerPeerId !== ownerPeerId) return false;
+    this.activeUploads.delete(uploadId);
+    try {
+      const safePath = this.assertConfined(session.tempPath, this.incomingDir);
+      if (fs.existsSync(safePath)) fs.unlinkSync(safePath);
+    } catch {
+      // ignore
+    }
+    return true;
+  }
+
   listFiles(): SharedFileMeta[] {
     return Array.from(this.files.values())
       .map((r) => r.meta)
@@ -358,6 +608,17 @@ export class FileStore {
       } catch {
         // continue
       }
+    }
+    for (const uploadId of Array.from(this.activeUploads.keys())) {
+      this.abortChunkedUpload(uploadId);
+    }
+    try {
+      for (const entry of fs.readdirSync(this.incomingDir)) {
+        const candidate = this.assertConfined(path.join(this.incomingDir, entry), this.incomingDir);
+        if (fs.existsSync(candidate)) fs.unlinkSync(candidate);
+      }
+    } catch {
+      // ignore cleanup errors on incomingDir
     }
     this.files.clear();
     this.submissions.clear();

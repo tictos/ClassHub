@@ -6,6 +6,7 @@ import type {
   UserRole,
 } from '../src/types/mesh.ts';
 
+export const STREAMING_ONLY_THRESHOLD_BYTES = 500 * 1024 * 1024; // > 500 Mo -> direct native HTTP Range streaming (avoids browser RAM/IndexedDB OOM on 5-7 Go files)
 export const HEAVY_FILE_THRESHOLD_BYTES = 50 * 1024 * 1024; // 50 Mo
 export const HEAVY_CHUNK_SIZE_BYTES = 1024 * 1024; // 1 Mo
 export const MEDIUM_FILE_THRESHOLD_BYTES = 512 * 1024; // 512 Ko
@@ -20,6 +21,13 @@ export interface ChunkGeometry {
 export function computeChunkGeometry(fileSize: number): ChunkGeometry {
   if (fileSize <= 0) {
     return { chunkSize: 1, totalChunks: 1, isChunkedP2P: false };
+  }
+  if (fileSize > STREAMING_ONLY_THRESHOLD_BYTES) {
+    return {
+      chunkSize: fileSize,
+      totalChunks: 1,
+      isChunkedP2P: false,
+    };
   }
   if (fileSize >= HEAVY_FILE_THRESHOLD_BYTES) {
     return {

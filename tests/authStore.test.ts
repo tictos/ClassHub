@@ -147,3 +147,162 @@ test('FileStore starts completely empty and only exposes files explicitly upload
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('FileStore chunked upload assembles multi-chunk files cleanly, enforces capacity, and cleans up on abort', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'classmesh-test-chunked-'));
+  try {
+    const store = new FileStore(tmpDir);
+
+    // Quota rejects > 50 Go cleanly with 413
+    const overLimit = store.checkStorageCapacity(60 * 1024 * 1024 * 1024);
+    assert.equal(overLimit.ok, false);
+    if (!overLimit.ok) {
+      assert.equal(overLimit.status, 413);
+    }
+
+    // Multi-chunk upload lifecycle
+    const part1 = Buffer.from('AAAA-HEADER-PART-1-');
+    const part2 = Buffer.from('BBBB-MIDDLE-PART-2-');
+    const part3 = Buffer.from('CCCC-END-PART-3');
+    const full = Buffer.concat([part1, part2, part3]);
+
+    const init = store.initChunkedUpload({
+      ownerPeerId: 'host-1',
+      originalName: 'Ubuntu_24.04_Desktop.iso',
+      size: full.length,
+      mimeType: 'application/octet-stream',
+      category: 'software',
+      targetOs: 'linux',
+      uploadedBy: 'Mac Hôte',
+    });
+    assert.equal(init.ok, true);
+    if (!init.ok) return;
+
+    // Wrong offset rejected
+    const badOffset = await store.appendUploadChunk(init.uploadId, 'host-1', 99, part1);
+    assert.equal(badOffset.ok, false);
+
+    // Wrong owner rejected
+    const badOwner = await store.appendUploadChunk(init.uploadId, 'other-peer', 0, part1);
+    assert.equal(badOwner.ok, false);
+
+    // Valid sequential chunks
+    const r1 = await store.appendUploadChunk(init.uploadId, 'host-1', 0, part1);
+    assert.equal(r1.ok, true);
+    const r2 = await store.appendUploadChunk(init.uploadId, 'host-1', part1.length, part2);
+    assert.equal(r2.ok, true);
+    const r3 = await store.appendUploadChunk(init.uploadId, 'host-1', part1.length + part2.length, part3);
+    assert.equal(r3.ok, true);
+
+    const done = store.completeChunkedUpload(init.uploadId, 'host-1');
+    assert.equal(done.ok, true);
+    if (!done.ok) return;
+
+    const record = store.getFileRecord(done.meta.id);
+    assert.ok(record);
+    assert.deepEqual(fs.readFileSync(record.diskPath), full);
+
+    // Abort deletes partial file from incomingDir
+    const initAbort = store.initChunkedUpload({
+      ownerPeerId: 'host-1',
+      originalName: 'Cancelled_7GB.dmg',
+      size: 100,
+      mimeType: 'application/octet-stream',
+      category: 'software',
+      targetOs: 'macos',
+      uploadedBy: 'Mac Hôte',
+    });
+    assert.equal(initAbort.ok, true);
+    if (initAbort.ok) {
+      await store.appendUploadChunk(initAbort.uploadId, 'host-1', 0, Buffer.alloc(10, 7));
+      assert.equal(store.abortChunkedUpload(initAbort.uploadId, 'host-1'), true);
+      assert.equal(fs.readdirSync(store.incomingDir).length, 0);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Hub HTTP chunked upload API + RFC 7233 Range streaming works end-to-end', async () => {
+  const { createHubServer } = await import('../server/hubServer.ts');
+  const hub = createHubServer(0);
+  await new Promise<void>((resolve) => hub.httpServer.listen(0, '127.0.0.1', () => resolve()));
+
+  try {
+    const addr = hub.httpServer.address();
+    assert.ok(addr && typeof addr === 'object');
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    // Claim Host
+    const claimRes = await fetch(`${base}/api/host/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ displayName: 'Mac Test', os: 'macos' }),
+    });
+    assert.equal(claimRes.status, 200);
+    const claimJson = (await claimRes.json()) as { session: { token: string } };
+    const token = claimJson.session.token;
+
+    const payload = Buffer.from('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ');
+    const initRes = await fetch(`${base}/api/files/upload/init`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        name: 'Gros_Logiciel.dmg',
+        size: payload.length,
+        mimeType: 'application/octet-stream',
+        category: 'software',
+        targetOs: 'macos',
+      }),
+    });
+    assert.equal(initRes.status, 201);
+    const { uploadId } = (await initRes.json()) as { uploadId: string };
+
+    // Send 2 binary chunks
+    const mid = 16;
+    const c1 = await fetch(`${base}/api/files/upload/${uploadId}/chunk`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/octet-stream',
+        'X-Upload-Offset': '0',
+      },
+      body: payload.subarray(0, mid),
+    });
+    assert.equal(c1.status, 200);
+
+    const c2 = await fetch(`${base}/api/files/upload/${uploadId}/chunk`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/octet-stream',
+        'X-Upload-Offset': String(mid),
+      },
+      body: payload.subarray(mid),
+    });
+    assert.equal(c2.status, 200);
+
+    const compRes = await fetch(`${base}/api/files/upload/${uploadId}/complete`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(compRes.status, 201);
+    const { file } = (await compRes.json()) as { file: { id: string; size: number } };
+    assert.equal(file.size, payload.length);
+
+    // Verify native ?token= Range streaming download (used for 5-7 Go files)
+    const rangeRes = await fetch(
+      `${base}/api/files/${encodeURIComponent(file.id)}/stream?token=${encodeURIComponent(token)}`,
+      { headers: { Range: 'bytes=10-19' } }
+    );
+    assert.equal(rangeRes.status, 206);
+    assert.equal(await rangeRes.text(), 'ABCDEFGHIJ');
+  } finally {
+    hub.fileStore.purgeSession();
+    hub.io.close();
+    hub.httpServer.close();
+  }
+});

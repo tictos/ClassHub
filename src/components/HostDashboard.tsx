@@ -226,7 +226,9 @@ export const HostDashboard: React.FC<HostDashboardProps> = ({
                   <td className="px-6 py-3.5 text-right font-mono text-xs tabular-nums text-slate-600 dark:text-slate-400">
                     {file.isChunkedP2P
                       ? `${file.totalChunks} chunks (${formatBytes(file.chunkSize)})`
-                      : 'Flux direct HTTP'}
+                      : file.size > 500 * 1024 * 1024
+                        ? 'Flux direct HTTP Range (gros fichier)'
+                        : 'Flux direct HTTP'}
                   </td>
                   <td className="px-6 py-3.5 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
                     {file.downloadsCount}
@@ -406,13 +408,13 @@ export const HostDashboard: React.FC<HostDashboardProps> = ({
                 </p>
                 <ol className="list-decimal list-inside space-y-1 text-amber-900 dark:text-amber-200/90">
                   <li>
-                    <strong>Sur macOS (sans box ni câble) :</strong> cliquez sur <strong>Ouvrir Partage macOS</strong> → <em>Partage Internet</em> (ⓘ) → partager <strong>« Pont Thunderbolt »</strong> vers <strong>« Wi-Fi »</strong> puis activez : votre Mac diffuse son propre Wi-Fi (<span className="font-mono">192.168.2.1</span>).
+                    <strong>Sur macOS (100 % hors-ligne, sans box) :</strong> coupez les <strong>données mobiles</strong> d’un smartphone, activez son <strong>Partage de connexion Wi-Fi</strong> et connectez ce Mac + les élèves dessus (0 Mo d’internet utilisé). Pour que le Mac diffuse lui-même le Wi-Fi (<span className="font-mono">192.168.2.1</span>), branchez d’abord un téléphone en <strong>USB</strong> avant d’activer <em>Partage Internet → Wi-Fi</em> (un Pont Thunderbolt sans câble n’émet pas de signal Wi-Fi sur macOS).
                   </li>
                   <li>
-                    <strong>Sur Windows 10/11 &amp; Linux :</strong> cliquez sur <strong>Créer le Wi-Fi sans box</strong> pour diffuser automatiquement un réseau Wi-Fi direct depuis la carte Wi-Fi du PC (aucune box ni internet requis).
+                    <strong>Sur Windows 10/11 &amp; Linux :</strong> cliquez sur <strong>Créer le Wi-Fi sans box</strong> pour diffuser directement un réseau Wi-Fi autonome depuis la carte Wi-Fi du PC (aucune box ni internet requis).
                   </li>
                   <li>
-                    Dès que le point d’accès est actif, l’adresse locale (<span className="font-mono">192.168.x.x</span> / <span className="font-mono">10.42.0.1</span>) et le QR Code se mettent à jour automatiquement.
+                    Dès qu’un réseau local est actif, l’adresse IP (<span className="font-mono">192.168.x.x</span> / <span className="font-mono">172.20.x.x</span> / <span className="font-mono">10.42.0.1</span>) et le QR Code se mettent à jour automatiquement.
                   </li>
                 </ol>
               </div>
