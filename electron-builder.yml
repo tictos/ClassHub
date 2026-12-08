@@ -1,34 +1,46 @@
 appId: org.classmesh.p2p
 productName: ClassMesh P2P
 copyright: Copyright © 2026 ClassMesh P2P
+npmRebuild: false
 directories:
   output: dist-electron
 files:
   - dist/**/*
-  - server.ts
-  - server/**/*
+  - dist-server/electron-server.cjs
   - electron/**/*
+  - public/pwa-512x512.png
+  - public/pwa-192x192.png
+  - public/manifest.webmanifest
+  - public/sw.js
   - package.json
-asarUnpack:
-  - server.ts
-  - server/**/*
-win:
-  target:
-    - target: nsis
-      arch:
-        - x64
-  icon: public/pwa-512x512.png
-nsis:
-  oneClick: false
-  allowToChangeInstallationDirectory: true
+  - "!node_modules/**/*"
+extraResources:
+  - from: build/icon.ico
+    to: icon.ico
 mac:
   category: public.app-category.education
+  identity: null
+  artifactName: ClassMesh-P2P-${version}-mac-${arch}.${ext}
   target:
-    - dmg
+    - target: zip
+      arch:
+        - arm64
+        - x64
   icon: public/pwa-512x512.png
+win:
+  signAndEditExecutable: false
+  artifactName: ClassMesh-P2P-${version}-win-${arch}.${ext}
+  target:
+    - target: zip
+      arch:
+        - x64
+        - arm64
+  icon: build/icon.ico
 linux:
   category: Education
+  artifactName: ClassMesh-P2P-${version}-linux-${arch}.${ext}
   target:
-    - AppImage
-    - deb
+    - target: AppImage
+      arch:
+        - x64
   icon: public/pwa-512x512.png

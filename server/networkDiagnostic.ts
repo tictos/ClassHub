@@ -1,6 +1,8 @@
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import type {
+  HotspotShareState,
   NetworkDiagnosticSummary,
   NetworkInterfaceDiagnostic,
   WifiBandType,
@@ -37,6 +39,7 @@ export function isLinkLocalIPv4(ip: string): boolean {
  */
 export function isVirtualInterfaceName(name: string): boolean {
   const lower = name.toLowerCase();
+  if (lower === 'bridge100') return false; // macOS Internet Sharing SoftAP
   return (
     lower.startsWith('docker') ||
     lower.startsWith('veth') ||
@@ -53,12 +56,33 @@ export function isVirtualInterfaceName(name: string): boolean {
     lower.startsWith('wg') ||
     lower.startsWith('tailscale') ||
     lower.startsWith('zt') ||
+    lower.startsWith('gif') ||
+    lower.startsWith('stf') ||
+    lower === 'bridge0' ||
     lower.includes('wsl') ||
     lower.includes('hyper-v') ||
     lower.includes('vethernet') ||
     lower.includes('virtualbox') ||
     lower.includes('vmware') ||
-    lower.includes('loopback')
+    lower.includes('virtual') ||
+    lower.includes('loopback') ||
+    lower.includes('bluetooth') ||
+    lower.includes('npcap') ||
+    lower.includes('warp') ||
+    lower.includes('cloudflare') ||
+    lower.includes('openvpn') ||
+    lower.includes('wintun') ||
+    lower.includes('wireguard') ||
+    lower.includes('zerotier') ||
+    lower.includes('proton') ||
+    lower.includes('nordlynx') ||
+    lower.includes('mullvad') ||
+    lower.includes('anyconnect') ||
+    lower.includes('fortinet') ||
+    lower.includes('juniper') ||
+    lower.includes('globalprotect') ||
+    lower.includes('hamachi') ||
+    lower.includes('radmin')
   );
 }
 
@@ -108,11 +132,19 @@ export function classifyInterface(
   const isHotspot =
     lower.includes('ap') ||
     lower.includes('hotspot') ||
+    lower.includes('softap') ||
+    lower.includes('swlan') ||
+    lower.startsWith('p2p') ||
     lower === 'bridge100' ||
     lower.includes('bridge') ||
     lower.includes('local area connection*') ||
+    lower.includes('connexion au réseau local*') ||
+    lower.includes('connexion au reseau local*') ||
     lower.includes('wi-fi direct') ||
+    lower.includes('wifi direct') ||
     raw.address.startsWith('192.168.137.') ||
+    raw.address.startsWith('192.168.49.') ||
+    raw.address.startsWith('192.168.43.') ||
     raw.address.startsWith('192.168.2.') ||
     raw.address.startsWith('10.42.0.') ||
     raw.address.startsWith('172.20.10.');
@@ -214,12 +246,12 @@ export function buildNetworkDiagnosticSummary(
         ? nonApipaPhysical
         : physicalCandidates;
 
-  // Prefer hotspot -> 5GHz Wi-Fi -> Ethernet -> 2.4GHz Wi-Fi -> any
+  // Prefer hotspot -> 5GHz Wi-Fi -> Wi-Fi -> Ethernet -> any
   const rank = (iface: NetworkInterfaceDiagnostic): number => {
     if (iface.kind === 'hotspot') return 5;
     if (iface.kind === 'wifi' && iface.band === '5ghz') return 4;
-    if (iface.kind === 'ethernet') return 3;
-    if (iface.kind === 'wifi' && iface.band === '2.4ghz') return 2;
+    if (iface.kind === 'wifi') return 3;
+    if (iface.kind === 'ethernet') return 2;
     return 1;
   };
 
@@ -230,6 +262,12 @@ export function buildNetworkDiagnosticSummary(
   const hasReachableLan = Boolean(primary && !isLinkLocalIPv4(primary.address));
   const band: WifiBandType = primary?.band ?? 'unknown';
   const p2pReinforced = band === '2.4ghz' || band === 'unknown';
+  const apIsolationRisk = Boolean(
+    hasReachableLan &&
+      primary?.kind !== 'hotspot' &&
+      ((primaryIp.startsWith('10.') && !primaryIp.startsWith('10.42.0.')) ||
+        (/^172\.(1[6-9]|2\d|3[0-1])\./.test(primaryIp) && !primaryIp.startsWith('172.20.10.')))
+  );
 
   let headline = 'Bande 2,4 GHz détectée : Mode P2P renforcé activé';
   let recommendation =
@@ -239,6 +277,10 @@ export function buildNetworkDiagnosticSummary(
     headline = 'Aucun réseau Wi-Fi / LAN actif détecté (mode local uniquement)';
     recommendation =
       'Cet ordinateur n’a pas encore d’adresse réseau locale (192.168.x.x / 10.x.x.x). Activez un Point d’accès (sur ce PC ou sur un smartphone même sans données mobiles / sans internet) ou branchez un routeur de poche, puis actualisez le réseau.';
+  } else if (apIsolationRisk) {
+    headline = 'Réseau partagé d’établissement / routeur détecté (10.x / 172.x)';
+    recommendation =
+      'Les réseaux Wi-Fi d’école, d’entreprise ou publics bloquent souvent la communication directe entre appareils (Isolation client / AP Isolation), même avec internet. Si les téléphones n’ouvrent pas le lien, créez un Wi-Fi éphémère ou utilisez le partage d’un smartphone.';
   } else if (band === '5ghz') {
     headline = 'Bande 5 GHz détectée : Vitesse optimale';
     recommendation =
@@ -254,6 +296,7 @@ export function buildNetworkDiagnosticSummary(
     port,
     hubUrl: `http://${primaryIp}:${port}`,
     hasReachableLan,
+    apIsolationRisk,
     band,
     headline,
     recommendation,
@@ -262,6 +305,109 @@ export function buildNetworkDiagnosticSummary(
     hostname,
     platform,
   };
+}
+
+/**
+ * Ensures that when ClassMesh's ephemeral Windows Wi-Fi Direct SoftAP is active,
+ * the generated Hub URL & QR Code ALWAYS point to the Hotspot gateway subnet
+ * (192.168.137.1) instead of an unreachable home/office Wi-Fi IP or 127.0.0.1.
+ * On Windows 10/11, the virtual adapter (`Local Area Connection*` / `Connexion au réseau local*`)
+ * often stays without an IPv4 until the very first student device connects — this helper
+ * advertises 192.168.137.1 immediately while flagging `hotspotIpPending: true` so the Host
+ * keeps polling and adopts the exact OS-assigned IP the instant it appears.
+ */
+export function applyActiveHotspotDiagnostic(
+  diag: NetworkDiagnosticSummary,
+  hotspot: HotspotShareState | null
+): NetworkDiagnosticSummary {
+  if (!hotspot || hotspot.status !== 'hotspot_active') {
+    return diag;
+  }
+
+  const realHotspotIface = diag.interfaces.find(
+    (iface) =>
+      iface.kind === 'hotspot' ||
+      iface.address.startsWith('192.168.137.') ||
+      iface.address.startsWith('10.42.0.')
+  );
+
+  if (realHotspotIface) {
+    const others = diag.interfaces.filter((iface) => iface.address !== realHotspotIface.address);
+    return {
+      ...diag,
+      primaryIp: realHotspotIface.address,
+      hubUrl: `http://${realHotspotIface.address}:${diag.port}`,
+      hasReachableLan: true,
+      hotspotIpPending: false,
+      apIsolationRisk: false,
+      interfaces: [realHotspotIface, ...others],
+    };
+  }
+
+  if (hotspot.mode === 'wifi_direct_ap' && hotspot.platform === 'win32') {
+    const gatewayIp = '192.168.137.1';
+    const syntheticHotspot: NetworkInterfaceDiagnostic = {
+      name: `Wi-Fi Éphémère (${hotspot.ssid || 'DIRECT-CM'})`,
+      address: gatewayIp,
+      mac: '00:00:00:00:00:00',
+      kind: 'hotspot',
+      band: '5ghz',
+      estimatedMbps: 433,
+      recommended: true,
+    };
+    return {
+      ...diag,
+      primaryIp: gatewayIp,
+      hubUrl: `http://${gatewayIp}:${diag.port}`,
+      hasReachableLan: true,
+      hotspotIpPending: true,
+      apIsolationRisk: false,
+      interfaces: [
+        syntheticHotspot,
+        ...diag.interfaces.filter((iface) => iface.address !== gatewayIp),
+      ],
+    };
+  }
+
+  return diag;
+}
+
+export async function probeLocalHostReachability(
+  port: number,
+  ips: string[]
+): Promise<Array<{ ip: string; url: string; reachable: boolean }>> {
+  const uniqueIps = Array.from(new Set(ips.filter((ip) => Boolean(ip && ip !== '0.0.0.0'))));
+  return Promise.all(
+    uniqueIps.map(
+      (ip) =>
+        new Promise<{ ip: string; url: string; reachable: boolean }>((resolve) => {
+          const url = `http://${ip}:${port}`;
+          const req = http.get(
+            {
+              host: ip,
+              port,
+              path: '/api/hub/status',
+              timeout: 900,
+            },
+            (res) => {
+              res.resume();
+              resolve({
+                ip,
+                url,
+                reachable: Boolean(res.statusCode && res.statusCode >= 200 && res.statusCode < 500),
+              });
+            }
+          );
+          req.on('timeout', () => {
+            req.destroy();
+            resolve({ ip, url, reachable: false });
+          });
+          req.on('error', () => {
+            resolve({ ip, url, reachable: false });
+          });
+        })
+    )
+  );
 }
 
 function readLinuxInterfaceHints(name: string): { linkSpeedMbps: number | null; isWireless: boolean } {

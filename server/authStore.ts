@@ -15,6 +15,9 @@ export interface ActiveHostRecord {
   peerId: string;
   displayName: string;
   claimedAt: string;
+  isRelay?: boolean;
+  relayWave?: number;
+  relayOriginHub?: string;
 }
 
 function generateSixDigitPin(): string {
@@ -88,6 +91,9 @@ export class AuthStore {
       claimedAt: this.activeHost?.claimedAt ?? null,
       openAccess: this.activeHost !== null && this.openAccess,
       filesCount,
+      isRelay: this.activeHost?.isRelay,
+      relayWave: this.activeHost?.relayWave,
+      relayOriginHub: this.activeHost?.relayOriginHub,
     };
   }
 
@@ -104,7 +110,8 @@ export class AuthStore {
   claimHostSession(
     displayName: string,
     os: TargetOS,
-    openAccess = true
+    openAccess = true,
+    relayOptions?: { isRelay?: boolean; relayWave?: number; relayOriginHub?: string }
   ): { ok: true; session: AuthSessionRecord } | { ok: false; activeHostName: string } {
     if (this.activeHost !== null) {
       return { ok: false, activeHostName: this.activeHost.displayName };
@@ -112,6 +119,15 @@ export class AuthStore {
 
     const token = crypto.randomBytes(32).toString('hex');
     const cleanName = displayName.trim().slice(0, 48) || 'Hôte Réseau';
+    const isRelay = Boolean(relayOptions?.isRelay);
+    const relayWave = isRelay
+      ? Math.max(2, Math.min(5, Math.round(Number(relayOptions?.relayWave) || 2)))
+      : undefined;
+    const relayOriginHub =
+      isRelay && typeof relayOptions?.relayOriginHub === 'string'
+        ? relayOptions.relayOriginHub.trim().slice(0, 64) || undefined
+        : undefined;
+
     const record: AuthSessionRecord = {
       token,
       peerId: `host-${crypto.randomBytes(6).toString('hex')}`,
@@ -129,6 +145,9 @@ export class AuthStore {
       peerId: record.peerId,
       displayName: record.displayName,
       claimedAt: new Date().toISOString(),
+      isRelay: isRelay || undefined,
+      relayWave,
+      relayOriginHub,
     };
 
     return { ok: true, session: record };
@@ -223,6 +242,55 @@ export class AuthStore {
 
     this.sessions.set(token, record);
     return { ok: true, session: record };
+  }
+
+  upgradeStudentToTeacher(
+    currentToken: string,
+    pin: string,
+    displayName?: string
+  ):
+    | { ok: true; session: AuthSessionRecord; previousPeerId: string }
+    | { ok: false; reason: 'no_host' | 'invalid_session' | 'host_cannot_downgrade' | 'invalid_pin' } {
+    if (!this.activeHost) {
+      return { ok: false, reason: 'no_host' };
+    }
+    const existing = this.sessions.get(currentToken);
+    if (!existing) {
+      return { ok: false, reason: 'invalid_session' };
+    }
+    if (existing.role === 'host') {
+      return { ok: false, reason: 'host_cannot_downgrade' };
+    }
+
+    const cleanPin = pin.replace(/\s+/g, '');
+    if (!/^\d{4,8}$/.test(cleanPin) || !safeEqualPin(cleanPin, this.teacherPin)) {
+      return { ok: false, reason: 'invalid_pin' };
+    }
+
+    const requestedName = typeof displayName === 'string' ? displayName.trim().slice(0, 48) : '';
+    const nextDisplayName =
+      requestedName ||
+      (/^Appareil #\d+$/.test(existing.displayName) ? 'Professeur' : existing.displayName);
+
+    if (existing.role === 'teacher') {
+      const updated: AuthSessionRecord = { ...existing, displayName: nextDisplayName };
+      this.sessions.set(currentToken, updated);
+      return { ok: true, session: updated, previousPeerId: existing.peerId };
+    }
+
+    const nextToken = crypto.randomBytes(32).toString('hex');
+    const nextRecord: AuthSessionRecord = {
+      token: nextToken,
+      peerId: `prof-${crypto.randomBytes(6).toString('hex')}`,
+      role: 'teacher',
+      displayName: nextDisplayName,
+      os: existing.os,
+      createdAt: Date.now(),
+    };
+
+    this.sessions.delete(currentToken);
+    this.sessions.set(nextToken, nextRecord);
+    return { ok: true, session: nextRecord, previousPeerId: existing.peerId };
   }
 
   verifyBearerHeader(headerValue: string | undefined): AuthSessionRecord | null {

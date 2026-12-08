@@ -1,5 +1,5 @@
 import React from 'react';
-import { LogOut, Moon, Sun } from 'lucide-react';
+import { Download, LogOut, Moon, Sun } from 'lucide-react';
 import type { SessionInfo, UserRole } from '../types/mesh.ts';
 import type { ThemeMode } from '../hooks/useTheme.ts';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
@@ -18,23 +18,23 @@ interface TopBarProps {
   activeNavId?: string;
   onSelectNav?: (id: string) => void;
   socketConnected?: boolean;
+  onOpenDownloads?: () => void;
+  dynamicDownloadLabel?: string;
+  hasWinOverlay?: boolean;
 }
 
 const ROLE_META: Record<UserRole, { label: string; style: string }> = {
   host: {
-    label: 'Hôte Réseau',
-    style:
-      'border-blue-600/30 bg-blue-50 text-blue-800 dark:border-blue-400/40 dark:bg-blue-950/60 dark:text-blue-200',
+    label: 'Hôte',
+    style: 'text-blue-700 dark:text-blue-400',
   },
   teacher: {
     label: 'Professeur',
-    style:
-      'border-amber-600/30 bg-amber-50 text-amber-900 dark:border-amber-400/40 dark:bg-amber-950/60 dark:text-amber-200',
+    style: 'text-amber-700 dark:text-amber-400',
   },
   student: {
     label: 'Étudiant',
-    style:
-      'border-emerald-600/30 bg-emerald-50 text-emerald-800 dark:border-emerald-400/40 dark:bg-emerald-950/60 dark:text-emerald-200',
+    style: 'text-emerald-700 dark:text-emerald-400',
   },
 };
 
@@ -47,29 +47,40 @@ export const TopBar: React.FC<TopBarProps> = ({
   activeNavId,
   onSelectNav,
   socketConnected = false,
+  onOpenDownloads,
+  dynamicDownloadLabel = 'Télécharger l’app',
+  hasWinOverlay = false,
 }) => {
   const roleBadge = session ? ROLE_META[session.role] : null;
 
   return (
-    <header className="sticky top-0 z-30 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-950/95 backdrop-blur-sm">
-      <div className="mx-auto flex max-w-7xl items-center justify-between gap-4 sm:gap-8 px-4 sm:px-6 h-16">
-        {/* Zone 1: Brand Wordmark */}
+    <header
+      className={`sticky ${hasWinOverlay ? 'top-9' : 'top-0'} z-30 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-950/95 backdrop-blur-sm`}
+    >
+      <div className="mx-auto flex max-w-7xl items-center justify-between gap-2 sm:gap-6 px-3 sm:px-6 h-14 sm:h-16">
+        {/* Zone 1: Brand Icon + Wordmark */}
         <button
           type="button"
           onClick={() => {
             if (!session) return;
             if (navItems[0] && onSelectNav) onSelectNav(navItems[0].id);
           }}
-          className="text-lg font-extrabold tracking-tight text-slate-950 dark:text-white whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-blue-600"
+          className="inline-flex items-center gap-2 sm:gap-2.5 text-base sm:text-lg font-extrabold tracking-tight text-slate-950 dark:text-white whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-blue-600"
         >
-          ClassMesh P2P
+          <img
+            src="/icon.svg"
+            alt=""
+            aria-hidden="true"
+            className="w-6 h-6 sm:w-7 sm:h-7 rounded-md shrink-0 shadow-xs"
+          />
+          <span>ClassMesh P2P</span>
         </button>
 
         {/* Zone 2: Clean Single-Line Navigation */}
         {navItems.length > 0 && onSelectNav ? (
           <nav
             aria-label="Navigation principale"
-            className="hidden md:flex items-center gap-6 text-sm font-medium"
+            className="hidden md:flex items-center gap-5 lg:gap-6 text-sm font-medium min-w-0"
           >
             {navItems.map((item) => {
               const active = item.id === activeNavId;
@@ -91,21 +102,33 @@ export const TopBar: React.FC<TopBarProps> = ({
             })}
           </nav>
         ) : (
-          <div className="hidden md:block text-sm text-slate-600 dark:text-slate-400 whitespace-nowrap truncate">
-            Partage local hors-ligne · Serveur + WebRTC Mesh
-          </div>
+          <div className="hidden md:block flex-1" aria-hidden="true" />
         )}
 
-        {/* Zone 3: Role Badge + Theme Switch + Session Action */}
-        <div className="flex items-center gap-2.5 shrink-0">
+        {/* Zone 3: Role + Download + Theme Switch + Session Action */}
+        <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0 min-w-0">
           {roleBadge && (
             <span
               data-testid="role-badge"
               title={socketConnected ? 'Connecté au Hub local' : 'Connexion au Hub...'}
-              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0 ${roleBadge.style}`}
+              className={`hidden sm:inline-flex items-center px-2 py-1 text-xs font-semibold whitespace-nowrap shrink-0 ${roleBadge.style}`}
             >
               {roleBadge.label}
             </span>
+          )}
+
+          {onOpenDownloads && (
+            <button
+              type="button"
+              data-testid="topbar-download-btn"
+              onClick={onOpenDownloads}
+              aria-label={dynamicDownloadLabel}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 px-2.5 py-1.5 sm:px-3 sm:py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" aria-hidden="true" />
+              <span className="sm:hidden">App</span>
+              <span className="hidden sm:inline">{dynamicDownloadLabel}</span>
+            </button>
           )}
 
           <PWAInstallButton />
@@ -115,7 +138,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             onClick={onToggleTheme}
             aria-label={theme === 'dark' ? 'Passer en mode clair' : 'Passer en mode sombre'}
             title={theme === 'dark' ? 'Mode clair (vidéoprojecteur)' : 'Mode sombre'}
-            className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0 cursor-pointer"
+            className="inline-flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0 cursor-pointer"
           >
             {theme === 'dark' ? (
               <Sun className="w-4 h-4" aria-hidden="true" />
@@ -129,7 +152,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               type="button"
               onClick={onLeaveSession}
               aria-label={session.role === 'host' ? 'Libérer le Hub' : 'Quitter la session'}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex h-8 sm:h-9 items-center justify-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-2 sm:px-3 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
               <span className="hidden sm:inline">
@@ -144,7 +167,7 @@ export const TopBar: React.FC<TopBarProps> = ({
       {navItems.length > 0 && onSelectNav && (
         <nav
           aria-label="Navigation mobile"
-          className="flex md:hidden items-center gap-1 overflow-x-auto border-t border-slate-200 dark:border-slate-800 px-4 py-1.5"
+          className="flex md:hidden items-center gap-1 overflow-x-auto border-t border-slate-200 dark:border-slate-800 px-3 py-1.5"
         >
           {navItems.map((item) => {
             const active = item.id === activeNavId;

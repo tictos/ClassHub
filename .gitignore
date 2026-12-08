@@ -1,8 +1,15 @@
 node_modules/
 build/
 dist/
+dist-server/
+dist-electron/
+dist-electron-stage/
+dist-android-stage/
+dist-win-stage/
+releases/
 coverage/
 .DS_Store
 *.log
 .env*
 !.env.example
+.aistudio/

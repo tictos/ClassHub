@@ -21,6 +21,8 @@ export interface NetworkDiagnosticSummary {
   port: number;
   hubUrl: string;
   hasReachableLan: boolean;
+  hotspotIpPending?: boolean;
+  apIsolationRisk?: boolean;
   band: WifiBandType;
   headline: string;
   recommendation: string;
@@ -44,6 +46,7 @@ export interface SharedFileMeta {
   uploadedAt: string;
   downloadsCount: number;
   sha256Short: string;
+  sha256?: string;
 }
 
 export interface HomeworkSubmission {
@@ -62,12 +65,18 @@ export interface DropboxState {
   submissionsCount: number;
 }
 
+export type ClientArch = 'x64' | 'arm64' | 'unknown';
+
+export type PeerConnectionState = 'active' | 'sleeping';
+
 export interface PeerPresence {
   peerId: string;
   displayName: string;
   role: UserRole;
   os: TargetOS;
   joinedAt: string;
+  connectionState?: PeerConnectionState;
+  sleepingSince?: string | null;
   webrtcCapable: boolean;
   activeFiles: string[];
   seedingChunksCount: number;
@@ -92,6 +101,7 @@ export interface SwarmTelemetry {
     toPeerId: string;
     fileId: string;
     chunkIndex: number;
+    transport?: 'http' | 'p2p';
     updatedAt: number;
   }>;
 }
@@ -105,6 +115,9 @@ export interface SessionInfo {
   classPin?: string;
   teacherPin?: string;
   qrDataUrl?: string;
+  isRelay?: boolean;
+  relayWave?: number;
+  relayOriginHub?: string;
 }
 
 export interface HubLockStatus {
@@ -113,6 +126,9 @@ export interface HubLockStatus {
   claimedAt: string | null;
   openAccess: boolean;
   filesCount: number;
+  isRelay?: boolean;
+  relayWave?: number;
+  relayOriginHub?: string;
 }
 
 export type HotspotStatusCode =
@@ -131,6 +147,10 @@ export interface HotspotShareState {
   canAutoToggle: boolean;
   canOpenOsSettings: boolean;
   startedByApp: boolean;
+  ephemeral?: boolean;
+  firewallReady?: boolean;
+  firewallIssueDetail?: string | null;
+  publicProfileDetected?: boolean;
   wifiQrDataUrl: string | null;
   platform: string;
   updatedAt: string;
@@ -156,6 +176,8 @@ export interface TransferProgressState {
   speedBytesPerSec: number;
   connectedPeersCount: number;
   mode: 'hybrid_p2p' | 'http_fallback' | 'direct_http';
+  integrityVerified?: boolean;
+  integrityRetried?: boolean;
   errorMessage?: string;
   downloadUrl?: string;
 }

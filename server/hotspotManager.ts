@@ -1,5 +1,6 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
+import os from 'node:os';
 import { promisify } from 'node:util';
 import QRCode from 'qrcode';
 import type { HotspotShareState, NetworkDiagnosticSummary } from '../src/types/mesh.ts';
@@ -14,6 +15,32 @@ const SAFE_IFNAME_REGEX = /^[a-zA-Z0-9._-]{1,32}$/;
  */
 export function escapeWifiQrField(value: string): string {
   return value.replace(/([\\;,:"])/g, '\\$1');
+}
+
+const EPHEMERAL_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+
+/**
+ * Generates single-use, session-ephemeral Wi-Fi SSID & WPA2 passphrase (Xender-style).
+ * Never reuses or exposes the user's personal Wi-Fi / Mobile Hotspot credentials.
+ */
+export function generateEphemeralHotspotCredentials(prefix = 'DIRECT-CM'): {
+  ssid: string;
+  password: string;
+} {
+  const randomChars = (length: number): string => {
+    const bytes = crypto.randomBytes(length);
+    let out = '';
+    for (let i = 0; i < length; i++) {
+      out += EPHEMERAL_ALPHABET[bytes[i] % EPHEMERAL_ALPHABET.length];
+    }
+    return out;
+  };
+
+  const cleanPrefix = prefix.replace(/[^a-zA-Z0-9-]/g, '').slice(0, 20) || 'DIRECT-CM';
+  return {
+    ssid: `${cleanPrefix}-${randomChars(4)}`,
+    password: randomChars(12),
+  };
 }
 
 export function buildWifiQrPayload(ssid: string, password: string): string {
@@ -60,22 +87,34 @@ export function detectActiveMacHotspot(diagnostic: NetworkDiagnosticSummary): st
 }
 
 /**
- * Static, non-interpolated PowerShell script that creates a 100% OFFLINE standalone
- * Wi-Fi Access Point on Windows 10/11 using WinRT WiFiDirectAdvertisementPublisher
- * (Legacy AP mode — works WITHOUT any Wi-Fi box, Ethernet cable, internet, or admin rights!).
- * Stays alive until terminated by HotspotManager.stopAppHotspot().
+ * Static, non-interpolated PowerShell script that creates a 100% OFFLINE, EPHEMERAL
+ * single-use Wi-Fi Direct Legacy Access Point (Xender-style) on Windows 10/11 using
+ * WinRT WiFiDirectAdvertisementPublisher.
+ * - Generates a fresh cryptographic random SSID (DIRECT-CM-XXXX) & 12-char passphrase EVERY launch.
+ * - NEVER reads or exposes the user's personal Windows Mobile Hotspot password.
+ * - Permanently destroyed the instant stopAppHotspot() terminates the process (zero auto-reconnect later).
  */
 const WINDOWS_WIFI_DIRECT_AP_SCRIPT = `
 $ErrorActionPreference = 'Stop'
 [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher,Windows.Devices.WiFiDirect,ContentType=WindowsRuntime] | Out-Null
 [Windows.Security.Credentials.PasswordCredential,Windows.Security.Credentials,ContentType=WindowsRuntime] | Out-Null
+$alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
+function New-RandomToken([int]$len) {
+  $bytes = New-Object byte[] $len
+  $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+  $rng.GetBytes($bytes)
+  $rng.Dispose()
+  $sb = New-Object System.Text.StringBuilder
+  foreach ($b in $bytes) { [void]$sb.Append($alphabet[$b % $alphabet.Length]) }
+  return $sb.ToString()
+}
 $pub = New-Object Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher
 $pub.Advertisement.IsAutonomousGroupOwnerEnabled = $true
 $pub.Advertisement.ListenStateDiscoverability = [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementListenStateDiscoverability]::Normal
 $pub.Advertisement.LegacySettings.IsEnabled = $true
-$rng = New-Object System.Random
-$pass = -join ((48..57) + (65..72) + (74..78) + (80..90) | Get-Random -Count 8 | ForEach-Object {[char]$_})
-$pub.Advertisement.LegacySettings.Ssid = 'DIRECT-CM-ClassMesh'
+$ssidSuffix = New-RandomToken 4
+$pass = New-RandomToken 12
+$pub.Advertisement.LegacySettings.Ssid = "DIRECT-CM-$ssidSuffix"
 $cred = New-Object Windows.Security.Credentials.PasswordCredential
 $cred.Password = $pass
 $pub.Advertisement.LegacySettings.Passphrase = $cred
@@ -100,35 +139,6 @@ if ($pub.Status.ToString() -eq 'Started') {
 }
 `.trim();
 
-// Fallback Windows Mobile Hotspot script (when a connection profile exists)
-const WINDOWS_TETHERING_START_SCRIPT = `
-$ErrorActionPreference = 'Stop'
-[Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime] | Out-Null
-[Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime] | Out-Null
-$profile = [Windows.Networking.Connectivity.NetworkInformation]::GetInternetConnectionProfile()
-if (-not $profile) {
-  $profiles = [Windows.Networking.Connectivity.NetworkInformation]::GetConnectionProfiles()
-  $profile = $profiles | Select-Object -First 1
-}
-if (-not $profile) {
-  Write-Output '{"ok":false,"reason":"no_profile"}'
-  exit 0
-}
-$mgr = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager]::CreateFromConnectionProfile($profile)
-if ($mgr.TetheringOperationalState -ne 'On') {
-  $op = $mgr.StartTetheringAsync()
-  while ($op.Status -eq 'Started') { Start-Sleep -Milliseconds 150 }
-}
-$cfg = $mgr.GetCurrentAccessPointConfiguration()
-$state = $mgr.TetheringOperationalState.ToString()
-@{
-  ok = ($state -eq 'On')
-  state = $state
-  ssid = $cfg.Ssid
-  passphrase = $cfg.Passphrase
-} | ConvertTo-Json -Compress
-`.trim();
-
 async function generateWifiQrDataUrl(ssid: string, password: string): Promise<string | null> {
   const cleanSsid = ssid.trim();
   if (!cleanSsid) return null;
@@ -145,6 +155,253 @@ async function generateWifiQrDataUrl(ssid: string, password: string): Promise<st
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function hasWindowsOrLinuxHotspotIp(): boolean {
+  const ifaces = os.networkInterfaces();
+  for (const [name, entries] of Object.entries(ifaces)) {
+    if (!entries) continue;
+    const lower = name.toLowerCase();
+    for (const entry of entries) {
+      if (entry.internal || (entry.family !== 'IPv4' && (entry.family as unknown) !== 4)) continue;
+      if (
+        entry.address.startsWith('192.168.137.') ||
+        entry.address.startsWith('10.42.0.') ||
+        lower.includes('local area connection*') ||
+        lower.includes('connexion au réseau local*') ||
+        lower.includes('connexion au reseau local*') ||
+        lower.includes('wi-fi direct')
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+async function waitForHotspotAdapter(maxMs = 3500): Promise<void> {
+  const deadline = Date.now() + maxMs;
+  while (Date.now() < deadline) {
+    if (hasWindowsOrLinuxHotspotIp()) return;
+    await sleep(350);
+  }
+}
+
+function getWindowsFirewallRuleName(port: number): string {
+  const safePort = Number.isInteger(port) && port > 0 && port <= 65535 ? port : 3000;
+  return `ClassMesh P2P Hub TCP ${safePort}`;
+}
+
+export interface HostFirewallInspection {
+  ready: boolean;
+  hasBlockRule: boolean;
+  publicProfile: boolean;
+  detail: string | null;
+}
+
+export async function inspectHostFirewall(port: number): Promise<HostFirewallInspection> {
+  const safePort = Number.isInteger(port) && port > 0 && port <= 65535 ? port : 3000;
+
+  if (process.platform === 'darwin') {
+    try {
+      const { stdout } = await execFileAsync(
+        '/usr/libexec/ApplicationFirewall/socketfilterfw',
+        ['--getglobalstate'],
+        { timeout: 2500 }
+      );
+      if (/enabled/i.test(stdout) && !/disabled/i.test(stdout)) {
+        return {
+          ready: false,
+          hasBlockRule: false,
+          publicProfile: false,
+          detail:
+            'Le Coupe-feu macOS est activé et peut bloquer les connexions entrantes des autres appareils sur le port ' +
+            safePort +
+            '. Autorisez ClassMesh / Node dans Réglages Système → Réseau → Coupe-feu (Options…).',
+        };
+      }
+    } catch {
+      // Ignore if socketfilterfw unavailable
+    }
+    return { ready: true, hasBlockRule: false, publicProfile: false, detail: null };
+  }
+
+  if (process.platform !== 'win32') {
+    return { ready: true, hasBlockRule: false, publicProfile: false, detail: null };
+  }
+
+  const ruleName = getWindowsFirewallRuleName(safePort);
+  let hasPortRule = false;
+  try {
+    const { stdout } = await execFileAsync(
+      'netsh',
+      ['advfirewall', 'firewall', 'show', 'rule', `name=${ruleName}`],
+      { timeout: 3000, windowsHide: true }
+    );
+    hasPortRule = stdout.includes(ruleName);
+  } catch {
+    hasPortRule = false;
+  }
+
+  let hasBlockRule = false;
+  let publicProfile = false;
+  try {
+    const inspectPs = `
+$ErrorActionPreference = 'SilentlyContinue'
+$blk = @(Get-NetFirewallApplicationFilter | Where-Object { $_.Program -like '*ClassMesh P2P*' -or $_.Program -like '*electron.exe' } | Get-NetFirewallRule | Where-Object { $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' -and $_.Action -eq 'Block' }).Count
+$pub = @(Get-NetConnectionProfile | Where-Object { $_.NetworkCategory -eq 'Public' }).Count
+Write-Output ("BLK=" + $blk + ";PUB=" + $pub)
+`.trim();
+    const { stdout } = await execFileAsync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', inspectPs],
+      { timeout: 3500, windowsHide: true }
+    );
+    const blkMatch = /BLK=(\d+)/.exec(stdout);
+    const pubMatch = /PUB=(\d+)/.exec(stdout);
+    hasBlockRule = Boolean(blkMatch && Number(blkMatch[1]) > 0);
+    publicProfile = Boolean(pubMatch && Number(pubMatch[1]) > 0);
+  } catch {
+    // Fallback to netsh result only
+  }
+
+  if (hasBlockRule) {
+    return {
+      ready: false,
+      hasBlockRule: true,
+      publicProfile,
+      detail: `Windows Defender contient une règle de BLOCAGE sur « ClassMesh P2P.exe » (souvent créée si seul "Réseaux privés" a été coché). Cliquez sur « Débloquer le Pare-feu Windows » pour supprimer le blocage et ouvrir le port ${safePort} sur tous les réseaux.`,
+    };
+  }
+
+  if (!hasPortRule) {
+    return {
+      ready: false,
+      hasBlockRule: false,
+      publicProfile,
+      detail: publicProfile
+        ? `Votre réseau Wi-Fi actuel est classé « Public » par Windows : le port TCP ${safePort} est bloqué par défaut tant qu’il n’est pas autorisé.`
+        : `Le port TCP ${safePort} n’est pas encore explicitement autorisé dans le Pare-feu Windows.`,
+    };
+  }
+
+  return { ready: true, hasBlockRule: false, publicProfile, detail: null };
+}
+
+export async function checkWindowsFirewallRule(port: number): Promise<boolean> {
+  const status = await inspectHostFirewall(port);
+  return status.ready;
+}
+
+export async function configureWindowsFirewallRule(
+  port: number,
+  allowUacPrompt: boolean
+): Promise<{ ok: boolean; message: string; inspection?: HostFirewallInspection }> {
+  if (process.platform === 'darwin') {
+    const macInspect = await inspectHostFirewall(port);
+    if (!macInspect.ready) {
+      return {
+        ok: false,
+        message:
+          macInspect.detail ||
+          `Coupe-feu macOS actif : autorisez l'application dans Réglages Système → Réseau → Coupe-feu.`,
+        inspection: macInspect,
+      };
+    }
+    return {
+      ok: true,
+      message: 'Coupe-feu macOS inactif ou autorisé.',
+      inspection: macInspect,
+    };
+  }
+
+  if (process.platform !== 'win32') {
+    return { ok: true, message: 'Règle Pare-feu Windows non requise sur ce système.' };
+  }
+
+  const safePort = Number.isInteger(port) && port > 0 && port <= 65535 ? port : 3000;
+  const ruleName = getWindowsFirewallRuleName(safePort);
+  const appRuleName = 'ClassMesh P2P App';
+  const exePath = process.execPath.replace(/'/g, "''");
+
+  const initialInspect = await inspectHostFirewall(safePort);
+  if (initialInspect.ready) {
+    return {
+      ok: true,
+      message: `Pare-feu Windows déjà autorisé sur le port TCP ${safePort} (réseaux Privés et Publics).`,
+      inspection: initialInspect,
+    };
+  }
+
+  const buildPowerShellApplyScript = (): string => `
+$ErrorActionPreference = 'SilentlyContinue'
+Get-NetFirewallApplicationFilter | Where-Object { $_.Program -like '*ClassMesh P2P*' -or $_.Program -like '*electron.exe' } | Get-NetFirewallRule | Where-Object { $_.Direction -eq 'Inbound' -and $_.Action -eq 'Block' } | Remove-NetFirewallRule
+netsh advfirewall firewall delete rule name="${ruleName}" | Out-Null
+netsh advfirewall firewall delete rule name="${appRuleName}" | Out-Null
+netsh advfirewall firewall add rule name="${ruleName}" dir=in action=allow protocol=TCP localport=${safePort} profile=any | Out-Null
+netsh advfirewall firewall add rule name="${appRuleName}" dir=in action=allow program='${exePath}' enable=yes profile=any | Out-Null
+`.trim();
+
+  // First try silently (succeeds immediately if ClassMesh was started with admin rights)
+  try {
+    await execFileAsync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', buildPowerShellApplyScript()],
+      { timeout: 5000, windowsHide: true }
+    );
+    const afterSilent = await inspectHostFirewall(safePort);
+    if (afterSilent.ready) {
+      return {
+        ok: true,
+        message: `Port TCP ${safePort} et application ClassMesh P2P autorisés (réseaux Privés et Publics).`,
+        inspection: afterSilent,
+      };
+    }
+  } catch {
+    // Non-admin process cannot modify firewall rules silently
+  }
+
+  if (!allowUacPrompt) {
+    return {
+      ok: false,
+      message:
+        initialInspect.detail ||
+        `Le Pare-feu Windows peut bloquer l'accès HTTP sur ce réseau (profil Public). Cliquez sur « Débloquer le Pare-feu Windows » pour ouvrir le port TCP ${safePort}.`,
+      inspection: initialInspect,
+    };
+  }
+
+  // Interactive 1-click UAC elevation requested explicitly by the Host
+  try {
+    const encoded = Buffer.from(buildPowerShellApplyScript(), 'utf16le').toString('base64');
+    const psCmd = `Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','${encoded}'`;
+    await execFileAsync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', psCmd],
+      { timeout: 30000, windowsHide: true }
+    );
+    const afterUac = await inspectHostFirewall(safePort);
+    if (afterUac.ready) {
+      return {
+        ok: true,
+        message: `Pare-feu Windows débloqué : les blocages éventuels ont été supprimés et le port TCP ${safePort} est ouvert pour toute la classe !`,
+        inspection: afterUac,
+      };
+    }
+    return {
+      ok: false,
+      message:
+        afterUac.detail ||
+        `Autorisation annulée ou non appliquée. Relancez l'action et acceptez la fenêtre Windows pour ouvrir le port ${safePort}.`,
+      inspection: afterUac,
+    };
+  } catch {
+    return {
+      ok: false,
+      message: `Impossible d'ouvrir la demande Administrateur Windows. Lancez « Autoriser-Pare-Feu-ClassMesh.bat » en tant qu'administrateur dans le dossier de l'application.`,
+      inspection: initialInspect,
+    };
+  }
 }
 
 export class HotspotManager {
@@ -174,34 +431,43 @@ export class HotspotManager {
       : 'Bande rapide détectée (5 GHz / LAN)';
 
     if (platform === 'win32') {
-      // Reuse existing active Windows SoftAP if already running
+      const firewallCheck = await configureWindowsFirewallRule(diagnostic.port, false);
+      // Reuse existing active ephemeral Windows SoftAP if already running
       if (this.activeWinApProcess && !this.activeWinApProcess.killed && this.currentState?.status === 'hotspot_active') {
+        this.currentState = {
+          ...this.currentState,
+          firewallReady: firewallCheck.ok,
+          firewallIssueDetail: firewallCheck.inspection?.detail ?? null,
+          publicProfileDetected: firewallCheck.inspection?.publicProfile ?? false,
+        };
         return this.currentState;
       }
 
+      // Strictly use ephemeral Wi-Fi Direct Legacy AP (Xender-style) — NEVER expose personal Mobile Hotspot password!
       const wifiDirectState = await this.tryStartWindowsWifiDirectAp(bandHint, now);
       if (wifiDirectState) {
-        this.currentState = wifiDirectState;
-        await sleep(1200); // Allow Windows DHCP to assign 192.168.137.1 to the new virtual AP adapter
-        return wifiDirectState;
-      }
-
-      const tetheringState = await this.tryStartWindowsTethering(bandHint, now);
-      if (tetheringState) {
-        this.currentState = tetheringState;
-        if (tetheringState.status === 'hotspot_active') {
-          await sleep(1000);
-        }
-        return tetheringState;
+        const enriched: HotspotShareState = {
+          ...wifiDirectState,
+          firewallReady: firewallCheck.ok,
+          firewallIssueDetail: firewallCheck.inspection?.detail ?? null,
+          publicProfileDetected: firewallCheck.inspection?.publicProfile ?? false,
+        };
+        this.currentState = enriched;
+        await waitForHotspotAdapter(3500); // Wait up to 3.5s for Windows ICS/DHCP to expose 192.168.137.1
+        return enriched;
       }
     } else if (platform === 'linux') {
+      if (this.activeLinuxConName && this.currentState?.status === 'hotspot_active') {
+        return this.currentState;
+      }
       const linuxState = await this.tryStartLinuxNmcliHotspot(bandHint, now);
       if (linuxState) {
         this.currentState = linuxState;
-        await sleep(1200); // Allow NetworkManager to assign 10.42.0.1
+        await waitForHotspotAdapter(2500); // Allow NetworkManager to assign 10.42.0.1
         return linuxState;
       }
     } else if (platform === 'darwin') {
+      const macFirewall = await inspectHostFirewall(diagnostic.port);
       const macBridgeIp = detectActiveMacHotspot(diagnostic);
       if (macBridgeIp) {
         const activeMac: HotspotShareState = {
@@ -214,6 +480,8 @@ export class HotspotManager {
           canAutoToggle: false,
           canOpenOsSettings: true,
           startedByApp: false,
+          firewallReady: macFirewall.ready,
+          firewallIssueDetail: macFirewall.detail,
           wifiQrDataUrl: this.currentState?.wifiQrDataUrl ?? null,
           platform,
           updatedAt: now,
@@ -234,6 +502,8 @@ export class HotspotManager {
         canAutoToggle: false,
         canOpenOsSettings: true,
         startedByApp: false,
+        firewallReady: macFirewall.ready,
+        firewallIssueDetail: macFirewall.detail,
         wifiQrDataUrl: null,
         platform,
         updatedAt: now,
@@ -242,6 +512,10 @@ export class HotspotManager {
       return macState;
     }
 
+    const firewallInspection =
+      platform === 'win32'
+        ? await inspectHostFirewall(diagnostic.port)
+        : { ready: true, hasBlockRule: false, publicProfile: false, detail: null };
     const lanReady: HotspotShareState = {
       status: diagnostic.hasReachableLan ? 'lan_ready' : 'manual_os_required',
       mode: diagnostic.hasReachableLan ? 'lan_existing' : 'manual_required',
@@ -251,15 +525,43 @@ export class HotspotManager {
       message: diagnostic.hasReachableLan
         ? `Hub partagé automatiquement sur tout le réseau local (${diagnostic.hubUrl}). Tous les appareils connectés au même Wi-Fi ou routeur peuvent y accéder directement.`
         : `Serveur prêt sur localhost:${diagnostic.port}, mais aucune carte Wi-Fi autonome n’a pu être démarrée sur cette machine. Activez un point d’accès (PC ou smartphone hors-ligne) puis cliquez sur Actualiser l’IP.`,
-      canAutoToggle: platform === 'win32',
-      canOpenOsSettings: platform === 'win32',
+      canAutoToggle: platform === 'win32' || platform === 'linux',
+      canOpenOsSettings: platform === 'win32' || platform === 'linux',
       startedByApp: false,
+      ephemeral: false,
+      firewallReady: firewallInspection.ready,
+      firewallIssueDetail: firewallInspection.detail,
+      publicProfileDetected: firewallInspection.publicProfile,
       wifiQrDataUrl: null,
       platform,
       updatedAt: now,
     };
     this.currentState = lanReady;
     return lanReady;
+  }
+
+  async ensureWindowsFirewall(port: number): Promise<{ ok: boolean; message: string; hotspot: HotspotShareState | null }> {
+    const result = await configureWindowsFirewallRule(port, true);
+    if (this.currentState) {
+      this.currentState = {
+        ...this.currentState,
+        firewallReady: result.ok,
+        firewallIssueDetail: result.inspection?.detail ?? (result.ok ? null : result.message),
+        publicProfileDetected: result.inspection?.publicProfile ?? this.currentState.publicProfileDetected,
+        updatedAt: new Date().toISOString(),
+      };
+    }
+    return { ...result, hotspot: this.currentState };
+  }
+
+  /**
+   * Tears down the current ephemeral hotspot and generates a brand-new random SSID & single-use password
+   * so previously connected devices cannot reconnect automatically.
+   */
+  async rotateEphemeralHotspot(diagnostic: NetworkDiagnosticSummary): Promise<HotspotShareState> {
+    await this.stopAppHotspot();
+    await sleep(300);
+    return this.autoShareOnHostStart(diagnostic);
   }
 
   /**
@@ -325,10 +627,11 @@ export class HotspotManager {
                   ssid,
                   password: password || null,
                   bandHint,
-                  message: `Réseau Wi-Fi autonome créé sans box ni internet (« ${ssid} »). Les étudiants peuvent s’y connecter directement puis scanner le QR Code du Hub.`,
+                  message: `Réseau Wi-Fi éphémère à usage unique créé (« ${ssid} » · sans mot de passe personnel ni accès internet). Détruit automatiquement à la fermeture du Hub.`,
                   canAutoToggle: true,
                   canOpenOsSettings: true,
                   startedByApp: true,
+                  ephemeral: true,
                   wifiQrDataUrl,
                   platform: 'win32',
                   updatedAt: now,
@@ -362,46 +665,6 @@ export class HotspotManager {
     });
   }
 
-  private async tryStartWindowsTethering(
-    bandHint: string,
-    now: string
-  ): Promise<HotspotShareState | null> {
-    try {
-      const { stdout } = await execFileAsync(
-        'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_TETHERING_START_SCRIPT],
-        { timeout: 6000, windowsHide: true }
-      );
-      const parsed = JSON.parse(stdout.trim()) as {
-        ok?: boolean;
-        ssid?: string;
-        passphrase?: string;
-      };
-      if (parsed.ok && parsed.ssid) {
-        const ssid = String(parsed.ssid).slice(0, 32);
-        const password = typeof parsed.passphrase === 'string' ? parsed.passphrase.slice(0, 63) : '';
-        const wifiQrDataUrl = await generateWifiQrDataUrl(ssid, password);
-        return {
-          status: 'hotspot_active',
-          mode: 'os_hotspot',
-          ssid,
-          password: password || null,
-          bandHint,
-          message: `Point d’accès Windows activé automatiquement (« ${ssid} »). Les étudiants peuvent rejoindre ce Wi-Fi puis ouvrir le Hub.`,
-          canAutoToggle: true,
-          canOpenOsSettings: true,
-          startedByApp: true,
-          wifiQrDataUrl,
-          platform: 'win32',
-          updatedAt: now,
-        };
-      }
-      return null;
-    } catch {
-      return null;
-    }
-  }
-
   private async tryStartLinuxNmcliHotspot(
     bandHint: string,
     now: string
@@ -426,9 +689,8 @@ export class HotspotManager {
         return null;
       }
 
-      const ssid = 'ClassMesh-Hub';
-      const password = crypto.randomBytes(4).toString('hex');
-      const conName = 'ClassMesh-AutoHotspot';
+      const { ssid, password } = generateEphemeralHotspotCredentials('ClassMesh');
+      const conName = `ClassMesh-Ephemeral-${crypto.randomBytes(3).toString('hex')}`;
 
       await execFileAsync(
         'nmcli',
@@ -457,10 +719,11 @@ export class HotspotManager {
         ssid,
         password,
         bandHint,
-        message: `Réseau Wi-Fi autonome Linux créé sans box ni internet (« ${ssid} » sur ${wifiIfname}). Tous les appareils de la salle peuvent s’y connecter.`,
+        message: `Réseau Wi-Fi éphémère Linux créé (« ${ssid} » sur ${wifiIfname} · mot de passe jetable supprimé à la fermeture).`,
         canAutoToggle: true,
         canOpenOsSettings: true,
         startedByApp: true,
+        ephemeral: true,
         wifiQrDataUrl,
         platform: 'linux',
         updatedAt: now,
@@ -530,7 +793,7 @@ export class HotspotManager {
     const prev = this.currentState;
     const next: HotspotShareState = {
       status: cleanSsid ? 'hotspot_active' : (prev?.status ?? 'lan_ready'),
-      mode: prev?.mode ?? 'os_hotspot',
+      mode: prev?.mode === 'wifi_direct_ap' ? 'wifi_direct_ap' : cleanSsid ? 'os_hotspot' : (prev?.mode ?? 'lan_existing'),
       ssid: cleanSsid || null,
       password: cleanPass || null,
       bandHint: prev?.bandHint ?? 'Réseau local',
@@ -540,6 +803,9 @@ export class HotspotManager {
       canAutoToggle: prev?.canAutoToggle ?? false,
       canOpenOsSettings: prev?.canOpenOsSettings ?? (process.platform === 'darwin' || process.platform === 'win32'),
       startedByApp: prev?.startedByApp ?? false,
+      firewallReady: prev?.firewallReady ?? true,
+      firewallIssueDetail: prev?.firewallIssueDetail ?? null,
+      publicProfileDetected: prev?.publicProfileDetected ?? false,
       wifiQrDataUrl,
       platform: process.platform,
       updatedAt: new Date().toISOString(),

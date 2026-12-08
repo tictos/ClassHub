@@ -14,11 +14,18 @@ import { AuthStore, type AuthSessionRecord } from './authStore.ts';
 import {
   FileStore,
   MAX_SINGLE_FILE_BYTES,
-  sanitizeDownloadFilename,
+  formatContentDisposition,
 } from './fileStore.ts';
-import { HotspotManager } from './hotspotManager.ts';
-import { inspectHostNetwork, resolveShareableBaseUrl } from './networkDiagnostic.ts';
+import { HotspotManager, inspectHostFirewall } from './hotspotManager.ts';
+import {
+  applyActiveHotspotDiagnostic,
+  inspectHostNetwork,
+  probeLocalHostReachability,
+  resolveShareableBaseUrl,
+} from './networkDiagnostic.ts';
+import { buildReleaseCatalog, resolveSafeReleasePath } from './releaseCatalog.ts';
 import { SwarmCoordinator } from './swarmCoordinator.ts';
+import { buildSmartJoinUrl } from '../src/utils/smartJoin.ts';
 
 declare global {
   namespace Express {
@@ -67,8 +74,9 @@ export function createHubServer(port: number): HubInstance {
       methods: ['GET', 'POST'],
     },
     maxHttpBufferSize: 1e6,
-    pingInterval: 10_000,
-    pingTimeout: 20_000,
+    // Generous heartbeat windows so phones locking their screen don't drop off the LAN topology prematurely
+    pingInterval: 25_000,
+    pingTimeout: 60_000,
   });
 
   const authStore = new AuthStore();
@@ -133,6 +141,28 @@ export function createHubServer(port: number): HubInstance {
 
   app.use(express.json({ limit: '1mb' }));
 
+  // Allow native Capacitor Android apps and local LAN Relay Handover (Wave 1 browser -> local 127.0.0.1:3000 Hub)
+  app.use('/api', (req, res, next) => {
+    const origin = req.headers.origin;
+    const isAllowedLocalOrigin =
+      Boolean(origin) &&
+      (origin === 'capacitor://localhost' ||
+        origin === 'ionic://localhost' ||
+        /^https?:\/\/(localhost|127\.0\.0\.1|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})(:\d+)?$/i.test(
+          origin || ''
+        ));
+    if (isAllowedLocalOrigin && origin) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,Range,X-Upload-Offset');
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
+    next();
+  });
+
   // Auth middleware helper
   function requireRoles(...allowedRoles: UserRole[]) {
     return (req: Request, res: Response, next: NextFunction): void => {
@@ -171,14 +201,34 @@ export function createHubServer(port: number): HubInstance {
     io.to('teachers').emit('submissions:updated', fileStore.listSubmissions());
   }
 
+  function getActivePort(): number {
+    const addr = httpServer.address();
+    if (addr && typeof addr === 'object' && typeof addr.port === 'number' && addr.port > 0) {
+      return addr.port;
+    }
+    return port;
+  }
+
+  function getLiveDiagnostic() {
+    return applyActiveHotspotDiagnostic(
+      inspectHostNetwork(getActivePort()),
+      hotspotManager.getState()
+    );
+  }
+
   async function buildHostQrDataUrl(originHint?: string): Promise<{ qrDataUrl: string; joinUrl: string }> {
-    const diag = inspectHostNetwork(port);
+    const diag = getLiveDiagnostic();
     const { classPin } = authStore.getPins();
     const baseUrl = resolveShareableBaseUrl(diag, originHint, selectedHostIp);
-    const joinUrl = authStore.isOpenAccess()
-      ? `${baseUrl}/?join=auto`
-      : `${baseUrl}/?join=1&pin=${encodeURIComponent(classPin)}`;
-    const qrDataUrl = await QRCode.toDataURL(joinUrl, {
+    const activeHotspot = hotspotManager.getState();
+    const { smartUrl, displayUrl } = buildSmartJoinUrl({
+      baseUrl,
+      openAccess: authStore.isOpenAccess(),
+      classPin,
+      ssid: activeHotspot?.ssid,
+      password: activeHotspot?.password,
+    });
+    const qrDataUrl = await QRCode.toDataURL(smartUrl, {
       width: 280,
       margin: 2,
       color: {
@@ -186,12 +236,71 @@ export function createHubServer(port: number): HubInstance {
         light: '#FFFFFF',
       },
     });
-    return { qrDataUrl, joinUrl };
+    return { qrDataUrl, joinUrl: displayUrl };
   }
+
+  // --- Public Multi-Platform Offline Installers & Kits ---
+  app.get('/api/releases', (_req, res) => {
+    res.json(buildReleaseCatalog());
+  });
+
+  app.get('/api/releases/download/:filename', (req, res) => {
+    const filename = String(req.params.filename || '');
+    const resolved = resolveSafeReleasePath(filename);
+    if (!resolved) {
+      res.status(404).json({ error: 'Paquet introuvable ou non encore compilé sur ce serveur.' });
+      return;
+    }
+
+    const fileSize = resolved.sizeBytes;
+    const rangeHeader = req.headers.range;
+
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Content-Disposition', formatContentDisposition(filename));
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Cache-Control', 'no-store');
+
+    if (rangeHeader) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+      if (!match) {
+        res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+        return;
+      }
+
+      const start = match[1] ? Number.parseInt(match[1], 10) : 0;
+      const end = match[2] ? Math.min(Number.parseInt(match[2], 10), fileSize - 1) : fileSize - 1;
+      if (Number.isNaN(start) || Number.isNaN(end) || start > end || start >= fileSize) {
+        res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+        return;
+      }
+
+      const contentLength = end - start + 1;
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
+      res.setHeader('Content-Length', String(contentLength));
+
+      const stream = fs.createReadStream(resolved.filePath, { start, end });
+      res.on('close', () => stream.destroy());
+      stream.on('error', () => {
+        if (!res.headersSent) res.status(500).end();
+      });
+      stream.pipe(res);
+      return;
+    }
+
+    res.status(200);
+    res.setHeader('Content-Length', String(fileSize));
+    const stream = fs.createReadStream(resolved.filePath);
+    res.on('close', () => stream.destroy());
+    stream.on('error', () => {
+      if (!res.headersSent) res.status(500).end();
+    });
+    stream.pipe(res);
+  });
 
   // --- Public Hub Status (non-sensitive network diagnostic & host lock status) ---
   app.get('/api/hub/status', (_req, res) => {
-    const diagnostic = inspectHostNetwork(port);
+    const diagnostic = getLiveDiagnostic();
     const telemetry = swarm.getTelemetry(
       fileStore.getDiskUsedBytes(),
       fileStore.getEffectiveStorageLimitBytes()
@@ -214,8 +323,18 @@ export function createHubServer(port: number): HubInstance {
       const safeOs: TargetOS = VALID_OS.has(osRaw) ? osRaw : 'windows';
       const originHint = typeof req.body?.originHint === 'string' ? req.body.originHint : undefined;
       const openAccess = typeof req.body?.openAccess === 'boolean' ? req.body.openAccess : true;
+      const isRelay = Boolean(req.body?.isRelay);
+      const relayWave =
+        typeof req.body?.relayWave === 'number' ? req.body.relayWave : isRelay ? 2 : undefined;
+      const relayOriginHub =
+        typeof req.body?.relayOriginHub === 'string' ? req.body.relayOriginHub : undefined;
 
-      const claim = authStore.claimHostSession(displayName, safeOs, openAccess);
+      const claim = authStore.claimHostSession(
+        displayName,
+        safeOs,
+        openAccess,
+        isRelay ? { isRelay: true, relayWave, relayOriginHub } : undefined
+      );
       if (!claim.ok) {
         res.status(409).json({
           error: `Un Hub est déjà hébergé par « ${claim.activeHostName} ». Un seul appareil peut héberger le réseau à la fois.`,
@@ -233,9 +352,9 @@ export function createHubServer(port: number): HubInstance {
       const pins = authStore.getPins();
       // Start standalone offline Hotspot FIRST so any newly created AP IP (192.168.137.1 / 10.42.0.1 / 192.168.2.1)
       // is immediately detected and encoded into diagnostic.hubUrl and the QR Code!
-      const initialDiag = inspectHostNetwork(port);
+      const initialDiag = inspectHostNetwork(getActivePort());
       const hotspot = await hotspotManager.autoShareOnHostStart(initialDiag);
-      const diagnostic = inspectHostNetwork(port);
+      const diagnostic = getLiveDiagnostic();
       const qrBundle = await buildHostQrDataUrl(originHint);
       const hubLock = getHubLockPayload();
       broadcastHubLock();
@@ -250,6 +369,9 @@ export function createHubServer(port: number): HubInstance {
           classPin: pins.classPin,
           teacherPin: pins.teacherPin,
           qrDataUrl: qrBundle.qrDataUrl,
+          isRelay: hubLock.isRelay,
+          relayWave: hubLock.relayWave,
+          relayOriginHub: hubLock.relayOriginHub,
         },
         joinUrl: qrBundle.joinUrl,
         diagnostic,
@@ -309,9 +431,9 @@ export function createHubServer(port: number): HubInstance {
   app.post('/api/host/hotspot/refresh', requireRoles('host'), async (req, res) => {
     try {
       const originHint = typeof req.body?.originHint === 'string' ? req.body.originHint : undefined;
-      const initialDiag = inspectHostNetwork(port);
+      const initialDiag = inspectHostNetwork(getActivePort());
       const hotspot = await hotspotManager.autoShareOnHostStart(initialDiag);
-      const diagnostic = inspectHostNetwork(port);
+      const diagnostic = getLiveDiagnostic();
       const qrBundle = await buildHostQrDataUrl(originHint);
       res.json({
         hotspot,
@@ -321,6 +443,57 @@ export function createHubServer(port: number): HubInstance {
       });
     } catch {
       res.status(500).json({ error: 'Impossible d’actualiser le partage Hotspot.' });
+    }
+  });
+
+  // --- Host: Rotate Ephemeral Hotspot (generates a brand-new random SSID + single-use password) ---
+  app.post('/api/host/hotspot/rotate', requireRoles('host'), async (req, res) => {
+    try {
+      const originHint = typeof req.body?.originHint === 'string' ? req.body.originHint : undefined;
+      const initialDiag = inspectHostNetwork(getActivePort());
+      const hotspot = await hotspotManager.rotateEphemeralHotspot(initialDiag);
+      const diagnostic = getLiveDiagnostic();
+      const qrBundle = await buildHostQrDataUrl(originHint);
+      res.json({
+        hotspot,
+        diagnostic,
+        qrDataUrl: qrBundle.qrDataUrl,
+        joinUrl: qrBundle.joinUrl,
+      });
+    } catch {
+      res.status(500).json({ error: 'Impossible de régénérer le réseau Wi-Fi éphémère.' });
+    }
+  });
+
+  // --- Host: 1-Click Windows Defender Firewall Rule Setup (TCP Port + Executable on Public + Private Profiles) ---
+  app.post('/api/host/hotspot/firewall', requireRoles('host'), async (_req, res) => {
+    try {
+      const result = await hotspotManager.ensureWindowsFirewall(getActivePort());
+      res.status(result.ok ? 200 : 400).json(result);
+    } catch {
+      res.status(500).json({ ok: false, message: 'Impossible de configurer le Pare-feu Windows.' });
+    }
+  });
+
+  // --- Host: Live Self-Test (Probes local HTTP reachability on every interface + Firewall + AP Isolation check) ---
+  app.post('/api/host/network/self-test', requireRoles('host'), async (_req, res) => {
+    try {
+      const activePort = getActivePort();
+      const diagnostic = getLiveDiagnostic();
+      const candidateIps = diagnostic.interfaces.map((iface) => iface.address);
+      const [probeResults, firewall] = await Promise.all([
+        probeLocalHostReachability(activePort, ['127.0.0.1', ...candidateIps]),
+        inspectHostFirewall(activePort),
+      ]);
+      res.json({
+        port: activePort,
+        primaryIp: diagnostic.primaryIp,
+        apIsolationRisk: Boolean(diagnostic.apIsolationRisk),
+        firewall,
+        probes: probeResults,
+      });
+    } catch {
+      res.status(500).json({ error: 'Échec du test réseau local.' });
     }
   });
 
@@ -336,7 +509,9 @@ export function createHubServer(port: number): HubInstance {
       const originHint = typeof req.body?.originHint === 'string' ? req.body.originHint : undefined;
       const preferredIpRaw =
         typeof req.body?.preferredIp === 'string' ? req.body.preferredIp.trim() : undefined;
-      const diagnostic = inspectHostNetwork(port);
+      const rawDiag = inspectHostNetwork(getActivePort());
+      const hotspot = hotspotManager.getState() ?? (await hotspotManager.autoShareOnHostStart(rawDiag));
+      const diagnostic = applyActiveHotspotDiagnostic(rawDiag, hotspot);
 
       if (preferredIpRaw) {
         const matched = diagnostic.interfaces.some((iface) => iface.address === preferredIpRaw);
@@ -349,7 +524,6 @@ export function createHubServer(port: number): HubInstance {
       }
 
       const qrBundle = await buildHostQrDataUrl(originHint);
-      const hotspot = hotspotManager.getState() ?? (await hotspotManager.autoShareOnHostStart(diagnostic));
       res.json({
         diagnostic,
         hotspot,
@@ -367,12 +541,14 @@ export function createHubServer(port: number): HubInstance {
     try {
       const ssid = typeof req.body?.ssid === 'string' ? req.body.ssid.trim() : '';
       const password = typeof req.body?.password === 'string' ? req.body.password : '';
+      const originHint = typeof req.body?.originHint === 'string' ? req.body.originHint : undefined;
       if (!ssid) {
         res.status(400).json({ error: 'Veuillez indiquer le nom du réseau Wi-Fi (SSID).' });
         return;
       }
       const hotspot = await hotspotManager.setManualWifiQr(ssid, password);
-      res.json({ hotspot });
+      const { qrDataUrl, joinUrl } = await buildHostQrDataUrl(originHint);
+      res.json({ hotspot, qrDataUrl, joinUrl });
     } catch {
       res.status(500).json({ error: 'Impossible de générer le QR Code Wi-Fi.' });
     }
@@ -407,7 +583,7 @@ export function createHubServer(port: number): HubInstance {
         displayName: session.displayName,
         os: session.os,
       },
-      diagnostic: inspectHostNetwork(port),
+      diagnostic: getLiveDiagnostic(),
       files: fileStore.listFiles(),
       dropbox: fileStore.getDropboxState(),
       telemetry: swarm.getTelemetry(
@@ -450,10 +626,61 @@ export function createHubServer(port: number): HubInstance {
         displayName: session.displayName,
         os: session.os,
       },
-      diagnostic: inspectHostNetwork(port),
+      diagnostic: getLiveDiagnostic(),
       files: fileStore.listFiles(),
       dropbox: fileStore.getDropboxState(),
       submissions: session.role === 'teacher' ? fileStore.listSubmissions() : undefined,
+      telemetry: swarm.getTelemetry(
+        fileStore.getDiskUsedBytes(),
+        fileStore.getEffectiveStorageLimitBytes()
+      ),
+    });
+  });
+
+  // --- Upgrade Active Student Session to Teacher Role (Teacher PIN on another device) ---
+  app.post('/api/auth/upgrade-teacher', requireRoles('student', 'teacher'), (req, res) => {
+    const currentSession = req.meshSession!;
+    const pin = typeof req.body?.pin === 'string' ? req.body.pin : '';
+    const displayName =
+      typeof req.body?.displayName === 'string' ? req.body.displayName : undefined;
+
+    if (!pin.trim()) {
+      res
+        .status(400)
+        .json({ error: 'Veuillez saisir le code PIN Professeur affiché sur l’Hôte.' });
+      return;
+    }
+
+    const upgrade = authStore.upgradeStudentToTeacher(currentSession.token, pin, displayName);
+    if (!upgrade.ok) {
+      if (upgrade.reason === 'no_host') {
+        res.status(409).json({ error: 'Aucun Hub actif.' });
+        return;
+      }
+      res.status(401).json({
+        error:
+          'Code PIN Professeur invalide. Vérifiez le code affiché sur l’appareil Hôte.',
+      });
+      return;
+    }
+
+    if (upgrade.previousPeerId !== upgrade.session.peerId) {
+      swarm.removePeer(upgrade.previousPeerId);
+      broadcastTelemetry();
+    }
+
+    res.json({
+      session: {
+        role: upgrade.session.role,
+        token: upgrade.session.token,
+        peerId: upgrade.session.peerId,
+        displayName: upgrade.session.displayName,
+        os: upgrade.session.os,
+      },
+      diagnostic: getLiveDiagnostic(),
+      files: fileStore.listFiles(),
+      dropbox: fileStore.getDropboxState(),
+      submissions: fileStore.listSubmissions(),
       telemetry: swarm.getTelemetry(
         fileStore.getDiskUsedBytes(),
         fileStore.getEffectiveStorageLimitBytes()
@@ -683,7 +910,7 @@ export function createHubServer(port: number): HubInstance {
       return;
     }
 
-    swarm.recordHostTransfer(req.meshSession?.peerId, chunk.buffer.length);
+    swarm.recordHostTransfer(req.meshSession?.peerId, chunk.buffer.length, fileId, chunkIndex);
     broadcastTelemetry();
 
     res.setHeader('Content-Type', 'application/octet-stream');
@@ -704,11 +931,10 @@ export function createHubServer(port: number): HubInstance {
     }
 
     const fileSize = record.meta.size;
-    const safeName = sanitizeDownloadFilename(record.meta.name);
     const rangeHeader = req.headers.range;
 
     res.setHeader('Accept-Ranges', 'bytes');
-    res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+    res.setHeader('Content-Disposition', formatContentDisposition(record.meta.name));
     res.setHeader('Content-Type', record.meta.mimeType || 'application/octet-stream');
 
     if (rangeHeader) {
@@ -731,7 +957,7 @@ export function createHubServer(port: number): HubInstance {
       res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
       res.setHeader('Content-Length', String(contentLength));
 
-      swarm.recordHostTransfer(req.meshSession?.peerId, contentLength);
+      swarm.recordHostTransfer(req.meshSession?.peerId, contentLength, fileId, start);
       if (start === 0) {
         fileStore.incrementDownloads(fileId);
         broadcastCatalog();
@@ -739,6 +965,16 @@ export function createHubServer(port: number): HubInstance {
       broadcastTelemetry();
 
       const stream = fs.createReadStream(record.diskPath, { start, end });
+      let lastPulseAt = Date.now();
+      stream.on('data', () => {
+        const now = Date.now();
+        if (now - lastPulseAt >= 1500) {
+          lastPulseAt = now;
+          if (swarm.touchHostStreamActivity(req.meshSession?.peerId, fileId, now)) {
+            broadcastTelemetry();
+          }
+        }
+      });
       res.on('close', () => stream.destroy());
       stream.on('error', () => {
         if (!res.headersSent) res.status(500).end();
@@ -750,11 +986,21 @@ export function createHubServer(port: number): HubInstance {
     res.status(200);
     res.setHeader('Content-Length', String(fileSize));
     fileStore.incrementDownloads(fileId);
-    swarm.recordHostTransfer(req.meshSession?.peerId, fileSize);
+    swarm.recordHostTransfer(req.meshSession?.peerId, fileSize, fileId, 0);
     broadcastCatalog();
     broadcastTelemetry();
 
     const stream = fs.createReadStream(record.diskPath);
+    let lastPulseAt = Date.now();
+    stream.on('data', () => {
+      const now = Date.now();
+      if (now - lastPulseAt >= 1500) {
+        lastPulseAt = now;
+        if (swarm.touchHostStreamActivity(req.meshSession?.peerId, fileId, now)) {
+          broadcastTelemetry();
+        }
+      }
+    });
     res.on('close', () => stream.destroy());
     stream.on('error', () => {
       if (!res.headersSent) res.status(500).end();
@@ -835,8 +1081,10 @@ export function createHubServer(port: number): HubInstance {
       res.status(404).json({ error: 'Devoir introuvable.' });
       return;
     }
-    const safeName = sanitizeDownloadFilename(`${sub.meta.studentName}_${sub.meta.fileName}`);
-    res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+    res.setHeader(
+      'Content-Disposition',
+      formatContentDisposition(`${sub.meta.studentName}_${sub.meta.fileName}`)
+    );
     res.setHeader('Content-Type', 'application/octet-stream');
     res.setHeader('Content-Length', String(sub.meta.size));
     fs.createReadStream(sub.diskPath).pipe(res);
@@ -845,6 +1093,7 @@ export function createHubServer(port: number): HubInstance {
   // --- Socket.io Local WebRTC Signaling & Swarm Coordination ---
   const socketByPeerId = new Map<string, string>();
   const peerIdBySocketId = new Map<string, string>();
+  const explicitLeavePeerIds = new Set<string>();
 
   io.use((socket, next) => {
     const token = typeof socket.handshake.auth?.token === 'string' ? socket.handshake.auth.token : '';
@@ -857,9 +1106,27 @@ export function createHubServer(port: number): HubInstance {
     next();
   });
 
+  // Lightweight periodic sweep for expired P2P topology links AND sleeping peers past the 3-min grace window
+  const linkSweepTimer = setInterval(() => {
+    const linksPruned = swarm.pruneExpiredLinks();
+    const expiredPeerIds = swarm.pruneExpiredSleepingPeers();
+    for (const expiredPeerId of expiredPeerIds) {
+      io.to('classroom').emit('swarm:peer-left', { peerId: expiredPeerId });
+    }
+    if (linksPruned || expiredPeerIds.length > 0) {
+      broadcastTelemetry();
+    }
+  }, 1_500);
+  linkSweepTimer.unref();
+
   io.on('connection', (socket) => {
     const session = socket.data.session as AuthSessionRecord;
     const webrtcCapable = socket.handshake.auth?.webrtcCapable !== false;
+
+    const previousSocketId = socketByPeerId.get(session.peerId);
+    if (previousSocketId && previousSocketId !== socket.id) {
+      peerIdBySocketId.delete(previousSocketId);
+    }
 
     socketByPeerId.set(session.peerId, socket.id);
     peerIdBySocketId.set(socket.id, session.peerId);
@@ -899,7 +1166,7 @@ export function createHubServer(port: number): HubInstance {
         if (typeof ack === 'function') ack({ error: 'Fichier introuvable' });
         return;
       }
-      const diag = inspectHostNetwork(port);
+      const diag = getLiveDiagnostic();
       const plan = swarm.assignChunksForPeer(
         session.peerId,
         fileId,
@@ -975,18 +1242,40 @@ export function createHubServer(port: number): HubInstance {
       });
     });
 
+    // Explicit heartbeat/wake-up when a mobile browser returns to foreground
+    socket.on('peer:heartbeat', () => {
+      if (swarm.wakePeer(session.peerId)) {
+        broadcastTelemetry();
+      }
+    });
+
+    // Voluntary departure (user clicked "Quitter") -> remove immediately from topology
+    socket.on('session:leave', () => {
+      explicitLeavePeerIds.add(session.peerId);
+    });
+
     socket.on('disconnect', () => {
       const peerId = peerIdBySocketId.get(socket.id);
       peerIdBySocketId.delete(socket.id);
       if (peerId && socketByPeerId.get(peerId) === socket.id) {
         socketByPeerId.delete(peerId);
-        swarm.removePeer(peerId);
-        io.to('classroom').emit('swarm:peer-left', { peerId });
+
+        const isExplicitLeave = explicitLeavePeerIds.delete(peerId);
+        const activeHost = authStore.getActiveHost();
+        const isHost = Boolean(activeHost && activeHost.peerId === peerId);
+
+        if (isExplicitLeave || isHost) {
+          swarm.removePeer(peerId);
+          io.to('classroom').emit('swarm:peer-left', { peerId });
+        } else {
+          // Passive disconnect (e.g. phone screen turned off): keep peer visible in "sleeping" state for 3 min
+          swarm.markPeerSleeping(peerId);
+          io.to('classroom').emit('swarm:peer-sleeping', { peerId });
+        }
         broadcastTelemetry();
 
         // Auto-release exclusive Host lock if the Host disconnects and does not return within 15s
-        const activeHost = authStore.getActiveHost();
-        if (activeHost && activeHost.peerId === peerId) {
+        if (isHost) {
           if (hostDisconnectTimer) clearTimeout(hostDisconnectTimer);
           hostDisconnectTimer = setTimeout(() => {
             if (!socketByPeerId.has(peerId)) {

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  applyActiveHotspotDiagnostic,
   buildNetworkDiagnosticSummary,
   classifyInterface,
   isPrivateIPv4,
@@ -182,4 +183,140 @@ test('classifyInterface identifies macOS en0 as Wi-Fi and eth0 as Ethernet', () 
   assert.equal(eth.kind, 'ethernet');
   assert.equal(eth.band, 'ethernet');
   assert.equal(eth.estimatedMbps, 1000);
+
+  const frWinSoftAp = classifyInterface(
+    {
+      name: 'Connexion au réseau local* 12',
+      address: '192.168.137.1',
+      mac: '00:11:22:33:44:66',
+      internal: false,
+      family: 'IPv4',
+    },
+    'win32'
+  );
+  assert.equal(frWinSoftAp.kind, 'hotspot');
+});
+
+test('applyActiveHotspotDiagnostic advertises 192.168.137.1 immediately when Windows Wi-Fi Direct AP is pending, then switches to real adapter', () => {
+  const baseDiag = buildNetworkDiagnosticSummary(
+    [
+      {
+        name: 'Wi-Fi',
+        address: '192.168.1.45',
+        mac: 'aa:bb:cc:dd:ee:10',
+        internal: false,
+        family: 'IPv4',
+      },
+    ],
+    3000,
+    'prof-win11',
+    'win32'
+  );
+
+  const hotspotState = {
+    status: 'hotspot_active' as const,
+    mode: 'wifi_direct_ap' as const,
+    ssid: 'DIRECT-CM-ABCD',
+    password: 'PASS12345678',
+    bandHint: '5 GHz',
+    message: 'Actif',
+    canAutoToggle: true,
+    canOpenOsSettings: true,
+    startedByApp: true,
+    ephemeral: true,
+    firewallReady: false,
+    wifiQrDataUrl: null,
+    platform: 'win32',
+    updatedAt: new Date().toISOString(),
+  };
+
+  // Before Windows brings up Connexion au réseau local*, primaryIp MUST NOT stay on unreachable home Wi-Fi 192.168.1.45
+  const pendingDiag = applyActiveHotspotDiagnostic(baseDiag, hotspotState);
+  assert.equal(pendingDiag.primaryIp, '192.168.137.1');
+  assert.equal(pendingDiag.hubUrl, 'http://192.168.137.1:3000');
+  assert.equal(pendingDiag.hotspotIpPending, true);
+  assert.equal(pendingDiag.interfaces.length, 2);
+
+  // Once Windows assigns the real SoftAP adapter IP, hotspotIpPending flips to false
+  const withRealAdapter = buildNetworkDiagnosticSummary(
+    [
+      {
+        name: 'Wi-Fi',
+        address: '192.168.1.45',
+        mac: 'aa:bb:cc:dd:ee:10',
+        internal: false,
+        family: 'IPv4',
+      },
+      {
+        name: 'Connexion au réseau local* 12',
+        address: '192.168.137.1',
+        mac: 'aa:bb:cc:dd:ee:11',
+        internal: false,
+        family: 'IPv4',
+      },
+    ],
+    3000,
+    'prof-win11',
+    'win32'
+  );
+  const resolvedDiag = applyActiveHotspotDiagnostic(withRealAdapter, hotspotState);
+  assert.equal(resolvedDiag.primaryIp, '192.168.137.1');
+  assert.equal(resolvedDiag.hotspotIpPending, false);
+  assert.equal(resolvedDiag.apIsolationRisk, false);
+});
+
+test('buildNetworkDiagnosticSummary filters VPN/tunnel/Bluetooth NICs, prefers Wi-Fi over secondary Ethernet, and flags apIsolationRisk on 10.20.x.x', () => {
+  assert.equal(isVirtualInterfaceName('CloudflareWARP'), true);
+  assert.equal(isVirtualInterfaceName('Connexion réseau Bluetooth'), true);
+  assert.equal(isVirtualInterfaceName('OpenVPN Wintun'), true);
+
+  const diagWifiVsTunnel = buildNetworkDiagnosticSummary(
+    [
+      {
+        name: 'OpenVPN Wintun',
+        address: '10.20.0.191',
+        mac: '00:11:22:33:44:70',
+        internal: false,
+        family: 'IPv4',
+      },
+      {
+        name: 'Ethernet 2',
+        address: '10.20.5.191',
+        mac: '00:11:22:33:44:71',
+        internal: false,
+        family: 'IPv4',
+      },
+      {
+        name: 'Wi-Fi',
+        address: '192.168.1.50',
+        mac: '00:11:22:33:44:72',
+        internal: false,
+        family: 'IPv4',
+      },
+    ],
+    3000,
+    'host-win11',
+    'win32'
+  );
+
+  // Tunnel excluded and Wi-Fi preferred over secondary Ethernet
+  assert.equal(diagWifiVsTunnel.primaryIp, '192.168.1.50');
+  assert.equal(diagWifiVsTunnel.apIsolationRisk, false);
+
+  const diagCampus = buildNetworkDiagnosticSummary(
+    [
+      {
+        name: 'Wi-Fi',
+        address: '10.20.12.191',
+        mac: '00:11:22:33:44:73',
+        internal: false,
+        family: 'IPv4',
+      },
+    ],
+    3000,
+    'host-campus',
+    'win32'
+  );
+  assert.equal(diagCampus.primaryIp, '10.20.12.191');
+  assert.equal(diagCampus.apIsolationRisk, true);
 });

@@ -11,6 +11,22 @@
   html {
     font-family: var(--font-sans);
     scroll-behavior: smooth;
+    background-color: #f8fafc;
+    color-scheme: light;
+    overflow-x: clip;
+    scrollbar-width: thin;
+    scrollbar-color: #cbd5e1 #f1f5f9;
+  }
+
+  html.dark {
+    background-color: #020617;
+    color-scheme: dark;
+    scrollbar-color: #334155 #020617;
+  }
+
+  body {
+    overflow-x: clip;
+    min-height: 100%;
   }
 
   h1, h2, h3, h4 {
@@ -23,8 +39,49 @@
   }
 }
 
+/* Custom sleek scrollbars for Windows/Chromium so dark mode never renders a bright white vertical scrollbar track */
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-track {
+  background: #f1f5f9;
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: #cbd5e1;
+  border-radius: 9999px;
+  border: 2px solid #f1f5f9;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background-color: #94a3b8;
+}
+
+.dark *::-webkit-scrollbar-track {
+  background: #020617;
+}
+
+.dark *::-webkit-scrollbar-thumb {
+  background-color: #334155;
+  border: 2px solid #020617;
+}
+
+.dark *::-webkit-scrollbar-thumb:hover {
+  background-color: #475569;
+}
+
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+.electron-drag {
+  -webkit-app-region: drag;
+}
+
+.electron-no-drag {
+  -webkit-app-region: no-drag;
 }
 
 @media (prefers-reduced-motion: reduce) {

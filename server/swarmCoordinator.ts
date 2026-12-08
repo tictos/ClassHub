@@ -56,16 +56,23 @@ export function computeBandwidthSavedPercent(bytesHost: number, bytesPeers: numb
   return Math.min(100, Math.max(0, Math.round((bytesPeers / total) * 100)));
 }
 
+export const HUB_NODE_ID = '__hub__';
+export const PEER_SLEEP_GRACE_MS = 180_000; // 3 minutes grace window when a phone screen locks
+export const ACTIVE_HTTP_LINK_TTL_MS = 3_800; // Realistic linger for active Hub HTTP chunk/stream pulses
+export const ACTIVE_P2P_LINK_TTL_MS = 6_000; // Realistic linger for active WebRTC P2P chunk transfers
+
 interface ActiveLink {
   fromPeerId: string;
   toPeerId: string;
   fileId: string;
   chunkIndex: number;
+  transport: 'http' | 'p2p';
   updatedAt: number;
 }
 
 export class SwarmCoordinator {
   private peers = new Map<string, PeerPresence>();
+  private sleepingSinceMs = new Map<string, number>();
   // fileId -> chunkIndex -> Set<peerId>
   private chunkOwners = new Map<string, Map<number, Set<string>>>();
   // fileId -> round-robin cursor for disjoint host chunk distribution
@@ -82,12 +89,15 @@ export class SwarmCoordinator {
     webrtcCapable: boolean;
   }): PeerPresence {
     const existing = this.peers.get(input.peerId);
+    this.sleepingSinceMs.delete(input.peerId);
     const peer: PeerPresence = {
       peerId: input.peerId,
       displayName: input.displayName,
       role: input.role,
       os: input.os,
       joinedAt: existing?.joinedAt ?? new Date().toISOString(),
+      connectionState: 'active',
+      sleepingSince: null,
       webrtcCapable: input.webrtcCapable,
       activeFiles: existing?.activeFiles ?? [],
       seedingChunksCount: existing?.seedingChunksCount ?? 0,
@@ -99,8 +109,50 @@ export class SwarmCoordinator {
     return peer;
   }
 
+  /**
+   * Marks a peer as temporarily sleeping (e.g., mobile screen locked / Wi-Fi power-save)
+   * instead of deleting it from the Host Topology immediately.
+   * Active P2P links touching this peer are cleared so downloaders switch to active peers or Hub.
+   */
+  markPeerSleeping(peerId: string, nowMs = Date.now()): boolean {
+    const peer = this.peers.get(peerId);
+    if (!peer) return false;
+    peer.connectionState = 'sleeping';
+    peer.sleepingSince = new Date(nowMs).toISOString();
+    this.sleepingSinceMs.set(peerId, nowMs);
+
+    for (const [linkKey, link] of this.activeLinks.entries()) {
+      if (link.fromPeerId === peerId || link.toPeerId === peerId) {
+        this.activeLinks.delete(linkKey);
+      }
+    }
+    return true;
+  }
+
+  wakePeer(peerId: string): boolean {
+    const peer = this.peers.get(peerId);
+    if (!peer) return false;
+    const wasSleeping = peer.connectionState === 'sleeping';
+    peer.connectionState = 'active';
+    peer.sleepingSince = null;
+    this.sleepingSinceMs.delete(peerId);
+    return wasSleeping;
+  }
+
+  pruneExpiredSleepingPeers(nowMs = Date.now(), graceMs = PEER_SLEEP_GRACE_MS): string[] {
+    const removedIds: string[] = [];
+    for (const [peerId, startedAt] of this.sleepingSinceMs.entries()) {
+      if (nowMs - startedAt >= graceMs) {
+        this.removePeer(peerId);
+        removedIds.push(peerId);
+      }
+    }
+    return removedIds;
+  }
+
   removePeer(peerId: string): void {
     this.peers.delete(peerId);
+    this.sleepingSinceMs.delete(peerId);
     for (const fileMap of this.chunkOwners.values()) {
       for (const owners of fileMap.values()) {
         owners.delete(peerId);
@@ -145,8 +197,8 @@ export class SwarmCoordinator {
 
   /**
    * Computes a disjoint initial slice of chunks for this peer to fetch from the Host,
-   * while returning a complete map of which chunks are already held by other WebRTC peers.
-   * This prevents the "thundering herd" problem on a 2.4 GHz Host Wi-Fi card.
+   * while returning a complete map of which chunks are already held by other ACTIVE WebRTC peers.
+   * Sleeping mobile peers (screen locked) are excluded so downloads never stall waiting on them.
    */
   assignChunksForPeer(
     peerId: string,
@@ -165,7 +217,9 @@ export class SwarmCoordinator {
         ? Array.from(owners).filter((ownerId) => {
             if (ownerId === peerId) return false;
             const ownerPeer = this.peers.get(ownerId);
-            return Boolean(ownerPeer && ownerPeer.webrtcCapable);
+            return Boolean(
+              ownerPeer && ownerPeer.webrtcCapable && ownerPeer.connectionState !== 'sleeping'
+            );
           })
         : [];
 
@@ -211,15 +265,48 @@ export class SwarmCoordinator {
     };
   }
 
-  recordHostTransfer(peerId: string | undefined, bytes: number): void {
+  recordHostTransfer(
+    peerId: string | undefined,
+    bytes: number,
+    fileId = '__http__',
+    chunkIndex = 0,
+    nowMs = Date.now()
+  ): void {
     if (bytes <= 0) return;
     this.bytesServedByHost += bytes;
     if (peerId) {
       const peer = this.peers.get(peerId);
       if (peer) {
         peer.bytesFromHost += bytes;
+        const linkKey = `${HUB_NODE_ID}->${peerId}:${fileId}`;
+        this.activeLinks.set(linkKey, {
+          fromPeerId: HUB_NODE_ID,
+          toPeerId: peerId,
+          fileId,
+          chunkIndex,
+          transport: 'http',
+          updatedAt: nowMs,
+        });
       }
     }
+  }
+
+  touchHostStreamActivity(
+    peerId: string | undefined,
+    fileId = '__http__',
+    nowMs = Date.now()
+  ): boolean {
+    if (!peerId || !this.peers.has(peerId)) return false;
+    const linkKey = `${HUB_NODE_ID}->${peerId}:${fileId}`;
+    this.activeLinks.set(linkKey, {
+      fromPeerId: HUB_NODE_ID,
+      toPeerId: peerId,
+      fileId,
+      chunkIndex: 0,
+      transport: 'http',
+      updatedAt: nowMs,
+    });
+    return true;
   }
 
   recordPeerTransfer(input: {
@@ -228,8 +315,9 @@ export class SwarmCoordinator {
     fileId: string;
     chunkIndex: number;
     bytes: number;
+    nowMs?: number;
   }): void {
-    if (input.bytes <= 0) return;
+    if (input.bytes <= 0 || input.fromPeerId === input.toPeerId) return;
     this.bytesSharedByPeers += input.bytes;
 
     const receiver = this.peers.get(input.toPeerId);
@@ -247,7 +335,8 @@ export class SwarmCoordinator {
       toPeerId: input.toPeerId,
       fileId: input.fileId,
       chunkIndex: input.chunkIndex,
-      updatedAt: Date.now(),
+      transport: 'p2p',
+      updatedAt: input.nowMs ?? Date.now(),
     });
   }
 
@@ -279,24 +368,37 @@ export class SwarmCoordinator {
     }
   }
 
-  getTelemetry(diskUsedBytes: number, diskLimitBytes: number): SwarmTelemetry {
-    const now = Date.now();
+  pruneExpiredLinks(now = Date.now()): boolean {
+    let removed = false;
     for (const [key, link] of this.activeLinks.entries()) {
-      if (now - link.updatedAt > 15_000) {
+      const missingSender = link.fromPeerId !== HUB_NODE_ID && !this.peers.has(link.fromPeerId);
+      const missingReceiver = !this.peers.has(link.toPeerId);
+      const ttl = link.transport === 'http' ? ACTIVE_HTTP_LINK_TTL_MS : ACTIVE_P2P_LINK_TTL_MS;
+      if (missingSender || missingReceiver || link.fromPeerId === link.toPeerId || now - link.updatedAt > ttl) {
         this.activeLinks.delete(key);
+        removed = true;
       }
     }
+    return removed;
+  }
 
-    const peerList = Array.from(this.peers.values());
+  getTelemetry(diskUsedBytes: number, diskLimitBytes: number, nowMs = Date.now()): SwarmTelemetry {
+    this.pruneExpiredLinks(nowMs);
+
+    const peerList = Array.from(this.peers.values()).sort((a, b) => {
+      const timeCmp = a.joinedAt.localeCompare(b.joinedAt);
+      return timeCmp !== 0 ? timeCmp : a.peerId.localeCompare(b.peerId);
+    });
     const studentCount = peerList.filter((p) => p.role === 'student').length;
     const teacherCount = peerList.filter((p) => p.role === 'teacher').length;
     const activeLinks = Array.from(this.activeLinks.values());
+    const activeP2PLinks = activeLinks.filter((l) => l.transport === 'p2p').length;
 
     return {
       totalPeers: peerList.length,
       studentCount,
       teacherCount,
-      activeP2PLinks: activeLinks.length,
+      activeP2PLinks,
       bytesServedByHost: this.bytesServedByHost,
       bytesSharedByPeers: this.bytesSharedByPeers,
       bandwidthSavedPercent: computeBandwidthSavedPercent(

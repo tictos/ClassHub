@@ -1,0 +1,18 @@
+{
+	"appId": "com.tictechdigital.classmesh",
+	"appName": "ClassMesh P2P",
+	"webDir": "dist",
+	"server": {
+		"androidScheme": "http",
+		"cleartext": true,
+		"allowNavigation": [
+			"*"
+		]
+	},
+	"android": {
+		"allowMixedContent": true
+	},
+	"ios": {
+		"contentInset": "automatic"
+	}
+}

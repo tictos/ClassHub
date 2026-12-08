@@ -1,0 +1,43 @@
+{
+  "id": "/",
+  "name": "ClassMesh P2P",
+  "short_name": "ClassMesh",
+  "description": "Partage de fichiers hors-ligne haute vitesse pour salles de classe avec serveur local et essaimage P2P WebRTC.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "theme_color": "#0F172A",
+  "background_color": "#0F172A",
+  "lang": "fr",
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "related_applications": [
+    {
+      "platform": "play",
+      "id": "com.tictechdigital.classmesh"
+    },
+    {
+      "platform": "webapp",
+      "url": "/manifest.webmanifest"
+    }
+  ]
+}

@@ -306,3 +306,96 @@ test('Hub HTTP chunked upload API + RFC 7233 Range streaming works end-to-end', 
     hub.httpServer.close();
   }
 });
+
+test('Student joining by default can upgrade in-session to Teacher via /api/auth/upgrade-teacher and publish files', async () => {
+  const { createHubServer } = await import('../server/hubServer.ts');
+  const hub = createHubServer(0);
+  await new Promise<void>((resolve) => hub.httpServer.listen(0, '127.0.0.1', () => resolve()));
+
+  try {
+    const addr = hub.httpServer.address();
+    assert.ok(addr && typeof addr === 'object');
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    // Host device claims the classroom Hub (first computer)
+    const claimRes = await fetch(`${base}/api/host/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ displayName: 'PC Salle 204', os: 'windows' }),
+    });
+    assert.equal(claimRes.status, 200);
+    const claimJson = (await claimRes.json()) as {
+      session: { token: string; classPin?: string; teacherPin?: string };
+    };
+    const classPin = claimJson.session.classPin!;
+    const teacherPin = claimJson.session.teacherPin!;
+    assert.ok(teacherPin && classPin && teacherPin !== classPin);
+
+    // Second device joins by default (open access -> Student role)
+    const joinRes = await fetch(`${base}/api/auth/join-open`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ displayName: '', os: 'macos' }),
+    });
+    assert.equal(joinRes.status, 200);
+    const joinJson = (await joinRes.json()) as {
+      session: { role: string; token: string; peerId: string; displayName: string };
+    };
+    assert.equal(joinJson.session.role, 'student');
+    const studentToken = joinJson.session.token;
+
+    // Class PIN cannot unlock Teacher mode
+    const badUpgrade = await fetch(`${base}/api/auth/upgrade-teacher`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${studentToken}`,
+      },
+      body: JSON.stringify({ pin: classPin }),
+    });
+    assert.equal(badUpgrade.status, 401);
+
+    // Teacher PIN elevates the active session cleanly & rotates token
+    const goodUpgrade = await fetch(`${base}/api/auth/upgrade-teacher`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${studentToken}`,
+      },
+      body: JSON.stringify({ pin: teacherPin, displayName: 'Prof. Dupont' }),
+    });
+    assert.equal(goodUpgrade.status, 200);
+    const upgraded = (await goodUpgrade.json()) as {
+      session: { role: string; token: string; peerId: string; displayName: string };
+    };
+    assert.equal(upgraded.session.role, 'teacher');
+    assert.equal(upgraded.session.displayName, 'Prof. Dupont');
+    assert.notEqual(upgraded.session.token, studentToken);
+    assert.ok(upgraded.session.peerId.startsWith('prof-'));
+
+    // Old student token is revoked immediately
+    assert.equal(hub.authStore.verifyRawToken(studentToken), null);
+
+    // Upgraded Teacher token can publish resources to the Hub
+    const initUp = await fetch(`${base}/api/files/upload/init`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${upgraded.session.token}`,
+      },
+      body: JSON.stringify({
+        name: 'Cours_Mac_Prof.pdf',
+        size: 12,
+        mimeType: 'application/pdf',
+        category: 'course',
+        targetOs: 'all',
+      }),
+    });
+    assert.equal(initUp.status, 201);
+  } finally {
+    hub.fileStore.purgeSession();
+    hub.io.close();
+    hub.httpServer.close();
+  }
+});
+

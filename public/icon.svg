@@ -1,12 +1,55 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
-  <rect width="512" height="512" rx="112" fill="#0F172A"/>
-  <path d="M168 184L256 128L344 184V328L256 384L168 328V184Z" stroke="#2563EB" stroke-width="24" stroke-linejoin="round"/>
-  <path d="M168 184L344 328M344 184L168 328M256 128V384" stroke="#60A5FA" stroke-width="14" stroke-linecap="round" opacity="0.75"/>
-  <circle cx="256" cy="128" r="24" fill="#3B82F6"/>
-  <circle cx="344" cy="184" r="20" fill="#10B981"/>
-  <circle cx="344" cy="328" r="20" fill="#3B82F6"/>
-  <circle cx="256" cy="384" r="24" fill="#10B981"/>
-  <circle cx="168" cy="328" r="20" fill="#3B82F6"/>
-  <circle cx="168" cy="184" r="20" fill="#10B981"/>
-  <circle cx="256" cy="256" r="30" fill="#F8FAFC"/>
+  <defs>
+    <linearGradient id="cm-bg" x1="48" y1="32" x2="464" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#132A63"/>
+      <stop offset="55%" stop-color="#0B1530"/>
+      <stop offset="100%" stop-color="#071024"/>
+    </linearGradient>
+    <linearGradient id="cm-hub" x1="200" y1="200" x2="312" y2="312" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+    <linearGradient id="cm-link" x1="120" y1="120" x2="392" y2="392" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <linearGradient id="cm-node" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded app tile background -->
+  <rect width="512" height="512" rx="112" fill="url(#cm-bg)"/>
+
+  <!-- Subtle offline local Wi-Fi radar rings -->
+  <circle cx="256" cy="256" r="176" stroke="#38BDF8" stroke-width="4" stroke-dasharray="14 14" opacity="0.24"/>
+  <circle cx="256" cy="256" r="122" stroke="#60A5FA" stroke-width="5" opacity="0.28"/>
+
+  <!-- P2P Mesh spokes (Hub -> Wave 1 Relay Nodes) -->
+  <path d="M256 256L256 122M256 256L372 323M256 256L140 323" stroke="url(#cm-link)" stroke-width="14" stroke-linecap="round"/>
+
+  <!-- Peer-to-Peer Swarm Triangle (Classmate <-> Classmate direct exchange) -->
+  <path d="M256 122L372 323L140 323Z" stroke="#34D399" stroke-width="10" stroke-linejoin="round" opacity="0.72"/>
+
+  <!-- Outer Cascade Wave 2 branch links -->
+  <path d="M256 122L334 100M256 122L178 100M372 323L414 256M140 323L98 256" stroke="#38BDF8" stroke-width="7" stroke-linecap="round" opacity="0.58"/>
+
+  <!-- Wave 2 Outer Relay satellite dots -->
+  <circle cx="334" cy="100" r="13" fill="#38BDF8"/>
+  <circle cx="178" cy="100" r="13" fill="#38BDF8"/>
+  <circle cx="414" cy="256" r="13" fill="#38BDF8"/>
+  <circle cx="98" cy="256" r="13" fill="#38BDF8"/>
+
+  <!-- Wave 1 P2P Seeder Nodes -->
+  <circle cx="256" cy="122" r="28" fill="url(#cm-node)" stroke="#0B1530" stroke-width="7"/>
+  <circle cx="372" cy="323" r="28" fill="url(#cm-node)" stroke="#0B1530" stroke-width="7"/>
+  <circle cx="140" cy="323" r="28" fill="url(#cm-node)" stroke="#0B1530" stroke-width="7"/>
+
+  <!-- Central Classroom Hub Node -->
+  <circle cx="256" cy="256" r="64" fill="#2563EB" opacity="0.22"/>
+  <circle cx="256" cy="256" r="52" fill="url(#cm-hub)" stroke="#FFFFFF" stroke-width="6"/>
+
+  <!-- Bidirectional Broadcast / File Share Chevron inside Hub -->
+  <path d="M256 226L282 252H264V286H248V252H230L256 226Z" fill="#FFFFFF"/>
 </svg>

@@ -5,15 +5,27 @@ import type {
   TransferProgressState,
 } from '../types/mesh.ts';
 import { ChunkStorage } from './chunkStorage.ts';
+import { hubUrl, isNativeCapacitorApp } from './hubOrigin.ts';
+import {
+  DEFAULT_HTTP_CHUNK_TIMEOUT_MS,
+  DEFAULT_HTTP_MAX_RETRIES,
+  PeerHealthTracker,
+  executeWithTimeoutAndRetry,
+  getExpectedChunkLength,
+  isEndgamePhase,
+  shouldUseImmediateStreamDownload,
+} from './transferReliability.ts';
 
 /**
  * Moteur de transfert Hybride (HTTP Range + WebRTC Mesh P2P 100% hors-ligne)
  * - Utilise strictement `iceServers: []` (aucune dépendance STUN/TURN internet)
- * - Découpe les échanges DataChannel en trames de 16 Ko pour compatibilité multi-navigateurs
- * - Bascule automatiquement sur le streaming HTTP `Range` si WebRTC échoue ou est indisponible
+ * - Découpe les échanges DataChannel en trames de 16 Ko avec backpressure SCTP sécurisé
+ * - Anti-blocage 97% : cooldown des pairs en veille/injoignables, mode Endgame HTTP rapide,
+ *   timeout + retry automatique sur chaque chunk HTTP, et passe de vérification avant assemblage
  */
 const DC_SLICE_SIZE = 16 * 1024;
-const P2P_REQUEST_TIMEOUT_MS = 3500;
+const P2P_CONNECT_TIMEOUT_MS = 2200;
+const P2P_REQUEST_TIMEOUT_MS = 3200;
 
 interface ControlRequestMessage {
   type: 'chunk-req';
@@ -40,6 +52,7 @@ interface ControlErrorMessage {
 type ControlMessage = ControlRequestMessage | ControlMetaMessage | ControlErrorMessage;
 
 interface PendingPeerChunk {
+  remotePeerId: string;
   fileId: string;
   chunkIndex: number;
   expectedBytes: number;
@@ -57,6 +70,11 @@ interface PeerLink {
   readyPromise: Promise<RTCDataChannel>;
   resolveReady: (dc: RTCDataChannel) => void;
   rejectReady: (err: Error) => void;
+  settled: boolean;
+}
+
+interface WakeLockSentinelLike {
+  release: () => Promise<void>;
 }
 
 function encodeBinarySlice(requestId: string, sliceIndex: number, payload: Uint8Array): ArrayBuffer {
@@ -88,6 +106,23 @@ function decodeBinarySlice(buffer: ArrayBuffer): { requestId: string; sliceIndex
   }
 }
 
+async function verifyBlobSha256(blob: Blob, expectedHex: string): Promise<boolean> {
+  if (
+    !expectedHex ||
+    expectedHex.length !== 64 ||
+    typeof crypto === 'undefined' ||
+    !crypto.subtle
+  ) {
+    return true;
+  }
+  const buffer = await blob.arrayBuffer();
+  const digestBuf = await crypto.subtle.digest('SHA-256', buffer);
+  const actualHex = Array.from(new Uint8Array(digestBuf))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+  return actualHex.toLowerCase() === expectedHex.toLowerCase();
+}
+
 export class HybridTransferEngine {
   readonly storage = new ChunkStorage();
   readonly webrtcSupported: boolean;
@@ -99,11 +134,15 @@ export class HybridTransferEngine {
 
   private peers = new Map<string, PeerLink>();
   private pendingRequests = new Map<string, PendingPeerChunk>();
+  private peerHealth = new PeerHealthTracker();
   // fileId -> chunkIndex -> Set<peerId>
   private knownPeerChunks = new Map<string, Map<number, Set<string>>>();
   private activeDownloads = new Map<string, TransferProgressState>();
+  private inProgressFileIds = new Set<string>();
+  private downloadedBlobs = new Map<string, Blob>();
   private forceHttpFallback = false;
   private destroyed = false;
+  private wakeLockSentinel: WakeLockSentinelLike | null = null;
 
   constructor(opts: {
     socket: Socket;
@@ -133,9 +172,51 @@ export class HybridTransferEngine {
     return count;
   }
 
+  /**
+   * Returns a verified Blob for a completed download so a student can immediately
+   * republish it when becoming a Wave 2+ Cascade Relay Hub.
+   */
+  async getDownloadedBlob(file: SharedFileMeta): Promise<Blob | null> {
+    const cached = this.downloadedBlobs.get(file.id);
+    if (cached) return cached;
+    if (file.isChunkedP2P) {
+      try {
+        return await this.storage.assembleBlob(file.id, file.totalChunks, file.mimeType);
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  private async acquireWakeLock(): Promise<void> {
+    if (typeof navigator === 'undefined') return;
+    const nav = navigator as Navigator & {
+      wakeLock?: { request: (type: 'screen') => Promise<WakeLockSentinelLike> };
+    };
+    if (!nav.wakeLock || this.wakeLockSentinel) return;
+    try {
+      this.wakeLockSentinel = await nav.wakeLock.request('screen');
+    } catch {
+      // WakeLock unsupported or denied by power-saver mode
+    }
+  }
+
+  private async releaseWakeLockIfIdle(): Promise<void> {
+    if (this.inProgressFileIds.size > 0 || !this.wakeLockSentinel) return;
+    const sentinel = this.wakeLockSentinel;
+    this.wakeLockSentinel = null;
+    try {
+      await sentinel.release();
+    } catch {
+      // ignore
+    }
+  }
+
   private bindSignalingEvents(): void {
     this.socket.on('swarm:peer-has-chunk', this.handlePeerHasChunk);
     this.socket.on('swarm:peer-left', this.handlePeerLeft);
+    this.socket.on('swarm:peer-sleeping', this.handlePeerSleeping);
     this.socket.on('webrtc:offer', this.handleRemoteOffer);
     this.socket.on('webrtc:answer', this.handleRemoteAnswer);
     this.socket.on('webrtc:ice', this.handleRemoteIce);
@@ -156,9 +237,17 @@ export class HybridTransferEngine {
     set.add(payload.peerId);
   };
 
+  private handlePeerSleeping = (payload: { peerId: string }) => {
+    if (!payload?.peerId) return;
+    // Peer locked its screen -> close stalled DataChannel and cooldown so downloads don't hang on it
+    this.peerHealth.recordFailure(payload.peerId);
+    this.closePeer(payload.peerId, 'Appareil passé en veille');
+  };
+
   private handlePeerLeft = (payload: { peerId: string }) => {
     if (!payload?.peerId) return;
-    this.closePeer(payload.peerId);
+    this.peerHealth.clearPeer(payload.peerId);
+    this.closePeer(payload.peerId, 'Pair déconnecté');
     for (const fileMap of this.knownPeerChunks.values()) {
       for (const owners of fileMap.values()) {
         owners.delete(payload.peerId);
@@ -168,8 +257,17 @@ export class HybridTransferEngine {
 
   private createPeerLink(remotePeerId: string, initiator: boolean): PeerLink {
     const existing = this.peers.get(remotePeerId);
-    if (existing && existing.pc.connectionState !== 'failed' && existing.pc.connectionState !== 'closed') {
+    if (
+      existing &&
+      existing.pc.connectionState !== 'failed' &&
+      existing.pc.connectionState !== 'closed' &&
+      existing.pc.connectionState !== 'disconnected'
+    ) {
       return existing;
+    }
+
+    if (existing) {
+      this.closePeer(remotePeerId, 'Réinitialisation de la connexion P2P');
     }
 
     // Strictement hors-ligne : aucun serveur STUN/TURN externe
@@ -180,14 +278,27 @@ export class HybridTransferEngine {
       resolveReady = resolve;
       rejectReady = reject;
     });
+    // Prevent unhandled rejection warnings when a background link closes cleanly
+    readyPromise.catch(() => undefined);
 
     const link: PeerLink = {
       peerId: remotePeerId,
       pc,
       dc: null,
       readyPromise,
-      resolveReady,
-      rejectReady,
+      resolveReady: (dc) => {
+        if (!link.settled) {
+          link.settled = true;
+          resolveReady(dc);
+        }
+      },
+      rejectReady: (err) => {
+        if (!link.settled) {
+          link.settled = true;
+          rejectReady(err);
+        }
+      },
+      settled: false,
     };
     this.peers.set(remotePeerId, link);
 
@@ -201,8 +312,12 @@ export class HybridTransferEngine {
     };
 
     pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'failed' || pc.connectionState === 'closed' || pc.connectionState === 'disconnected') {
-        this.closePeer(remotePeerId);
+      if (
+        pc.connectionState === 'failed' ||
+        pc.connectionState === 'closed' ||
+        pc.connectionState === 'disconnected'
+      ) {
+        this.closePeer(remotePeerId, `Connexion WebRTC ${pc.connectionState}`);
       }
     };
 
@@ -223,8 +338,8 @@ export class HybridTransferEngine {
           });
         })
         .catch((err) => {
-          rejectReady(err instanceof Error ? err : new Error('Offre WebRTC échouée'));
-          this.closePeer(remotePeerId);
+          link.rejectReady(err instanceof Error ? err : new Error('Offre WebRTC échouée'));
+          this.closePeer(remotePeerId, 'Offre WebRTC échouée');
         });
     }
 
@@ -234,7 +349,7 @@ export class HybridTransferEngine {
   private attachDataChannel(link: PeerLink, dc: RTCDataChannel): void {
     link.dc = dc;
     dc.binaryType = 'arraybuffer';
-    dc.bufferedAmountLowThreshold = 256 * 1024;
+    dc.bufferedAmountLowThreshold = 128 * 1024;
 
     dc.onopen = () => {
       link.resolveReady(dc);
@@ -242,10 +357,11 @@ export class HybridTransferEngine {
 
     dc.onerror = () => {
       link.rejectReady(new Error('Canal WebRTC interrompu'));
+      this.closePeer(link.peerId, 'Erreur DataChannel');
     };
 
     dc.onclose = () => {
-      this.closePeer(link.peerId);
+      this.closePeer(link.peerId, 'DataChannel fermé');
     };
 
     dc.onmessage = (event) => {
@@ -269,7 +385,7 @@ export class HybridTransferEngine {
         sdp: link.pc.localDescription,
       });
     } catch {
-      this.closePeer(payload.fromPeerId);
+      this.closePeer(payload.fromPeerId, 'Réponse offre WebRTC échouée');
     }
   };
 
@@ -281,7 +397,7 @@ export class HybridTransferEngine {
         await link.pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
       }
     } catch {
-      this.closePeer(payload.fromPeerId);
+      this.closePeer(payload.fromPeerId, 'Réponse WebRTC invalide');
     }
   };
 
@@ -308,44 +424,57 @@ export class HybridTransferEngine {
       if (!dc || dc.readyState !== 'open') return;
       const chunkBuf = await this.storage.getChunk(msg.fileId, msg.chunkIndex);
       if (!chunkBuf) {
-        dc.send(
-          JSON.stringify({
-            type: 'chunk-err',
-            requestId: msg.requestId,
-            reason: 'Chunk non disponible localement',
-          } satisfies ControlErrorMessage)
-        );
+        try {
+          dc.send(
+            JSON.stringify({
+              type: 'chunk-err',
+              requestId: msg.requestId,
+              reason: 'Chunk non disponible localement',
+            } satisfies ControlErrorMessage)
+          );
+        } catch {
+          // ignore send error on closing channel
+        }
         return;
       }
 
       const bytes = new Uint8Array(chunkBuf);
       const totalSlices = Math.max(1, Math.ceil(bytes.length / DC_SLICE_SIZE));
-      dc.send(
-        JSON.stringify({
-          type: 'chunk-meta',
-          requestId: msg.requestId,
-          fileId: msg.fileId,
-          chunkIndex: msg.chunkIndex,
-          totalBytes: bytes.length,
-          slices: totalSlices,
-        } satisfies ControlMetaMessage)
-      );
+      try {
+        dc.send(
+          JSON.stringify({
+            type: 'chunk-meta',
+            requestId: msg.requestId,
+            fileId: msg.fileId,
+            chunkIndex: msg.chunkIndex,
+            totalBytes: bytes.length,
+            slices: totalSlices,
+          } satisfies ControlMetaMessage)
+        );
 
-      for (let s = 0; s < totalSlices; s++) {
-        if (dc.readyState !== 'open') return;
-        // Backpressure control so we never overflow the WebRTC SCTP send buffer
-        if (dc.bufferedAmount > 1024 * 1024) {
-          await new Promise<void>((resolve) => {
-            const onLow = () => {
-              dc.removeEventListener('bufferedamountlow', onLow);
-              resolve();
-            };
-            dc.addEventListener('bufferedamountlow', onLow);
-            setTimeout(resolve, 150);
-          });
+        for (let s = 0; s < totalSlices; s++) {
+          if (dc.readyState !== 'open' || this.destroyed) return;
+          // Backpressure control so we never overflow mobile SCTP buffers
+          if (dc.bufferedAmount > 512 * 1024) {
+            await new Promise<void>((resolve) => {
+              let done = false;
+              const finish = () => {
+                if (done) return;
+                done = true;
+                dc.removeEventListener('bufferedamountlow', finish);
+                resolve();
+              };
+              dc.addEventListener('bufferedamountlow', finish);
+              setTimeout(finish, 120);
+            });
+          }
+          if (dc.readyState !== 'open' || this.destroyed) return;
+          const slice = bytes.subarray(s * DC_SLICE_SIZE, (s + 1) * DC_SLICE_SIZE);
+          dc.send(encodeBinarySlice(msg.requestId, s, slice));
         }
-        const slice = bytes.subarray(s * DC_SLICE_SIZE, (s + 1) * DC_SLICE_SIZE);
-        dc.send(encodeBinarySlice(msg.requestId, s, slice));
+      } catch {
+        // Channel saturated or closed mid-send; close cleanly so receiver falls back immediately
+        this.closePeer(link.peerId, 'Saturation DataChannel');
       }
       return;
     }
@@ -385,12 +514,16 @@ export class HybridTransferEngine {
       let offset = 0;
       for (let i = 0; i < pending.expectedSlices; i++) {
         const part = pending.receivedSlices.get(i);
-        if (!part) {
-          pending.reject(new Error('Trame WebRTC manquante'));
+        if (!part || offset + part.length > merged.length) {
+          pending.reject(new Error('Trame WebRTC corrompue ou manquante'));
           return;
         }
         merged.set(part, offset);
         offset += part.length;
+      }
+      if (offset !== pending.expectedBytes) {
+        pending.reject(new Error('Taille de chunk WebRTC incohérente'));
+        return;
       }
       pending.resolve(merged.buffer);
     }
@@ -398,91 +531,142 @@ export class HybridTransferEngine {
 
   private async fetchChunkFromPeer(
     remotePeerId: string,
-    fileId: string,
+    file: SharedFileMeta,
     chunkIndex: number
   ): Promise<ArrayBuffer> {
     if (!this.webrtcSupported || this.forceHttpFallback) {
       throw new Error('WebRTC désactivé');
     }
 
+    const expectedLen = getExpectedChunkLength(file, chunkIndex);
     const link = this.createPeerLink(remotePeerId, true);
-    const dc = await Promise.race([
-      link.readyPromise,
-      new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('Délai de connexion WebRTC dépassé')), 2500)
-      ),
-    ]);
 
-    const requestId = `${fileId.slice(0, 6)}-${chunkIndex}-${Math.random().toString(36).slice(2, 8)}`;
+    let dc: RTCDataChannel;
+    try {
+      dc = await Promise.race([
+        link.readyPromise,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('Délai de connexion WebRTC dépassé')), P2P_CONNECT_TIMEOUT_MS)
+        ),
+      ]);
+    } catch (err) {
+      // Crucial: tear down stalled/zombie PeerLink immediately so we never hang on it again
+      this.peerHealth.recordFailure(remotePeerId);
+      this.closePeer(remotePeerId, 'Connexion P2P expirée');
+      throw err;
+    }
 
-    return new Promise<ArrayBuffer>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pendingRequests.delete(requestId);
-        reject(new Error('Délai de réception P2P dépassé'));
-      }, P2P_REQUEST_TIMEOUT_MS);
+    if (dc.readyState !== 'open') {
+      this.peerHealth.recordFailure(remotePeerId);
+      this.closePeer(remotePeerId, 'DataChannel non ouvert');
+      throw new Error('DataChannel non ouvert');
+    }
 
-      this.pendingRequests.set(requestId, {
-        fileId,
-        chunkIndex,
-        expectedBytes: 0,
-        expectedSlices: 0,
-        receivedSlices: new Map(),
-        resolve,
-        reject,
-        timer,
+    const requestId = `${file.id.slice(0, 6)}-${chunkIndex}-${Math.random().toString(36).slice(2, 8)}`;
+
+    try {
+      const data = await new Promise<ArrayBuffer>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          this.pendingRequests.delete(requestId);
+          reject(new Error('Délai de réception P2P dépassé'));
+        }, P2P_REQUEST_TIMEOUT_MS);
+
+        this.pendingRequests.set(requestId, {
+          remotePeerId,
+          fileId: file.id,
+          chunkIndex,
+          expectedBytes: 0,
+          expectedSlices: 0,
+          receivedSlices: new Map(),
+          resolve,
+          reject,
+          timer,
+        });
+
+        try {
+          dc.send(
+            JSON.stringify({
+              type: 'chunk-req',
+              requestId,
+              fileId: file.id,
+              chunkIndex,
+            } satisfies ControlRequestMessage)
+          );
+        } catch (err) {
+          clearTimeout(timer);
+          this.pendingRequests.delete(requestId);
+          reject(err instanceof Error ? err : new Error('Envoi DataChannel impossible'));
+        }
       });
 
-      try {
-        dc.send(
-          JSON.stringify({
-            type: 'chunk-req',
-            requestId,
-            fileId,
-            chunkIndex,
-          } satisfies ControlRequestMessage)
-        );
-      } catch (err) {
-        clearTimeout(timer);
-        this.pendingRequests.delete(requestId);
-        reject(err instanceof Error ? err : new Error('Envoi DataChannel impossible'));
+      if (expectedLen > 0 && data.byteLength !== expectedLen) {
+        throw new Error(`Chunk P2P incomplet (${data.byteLength}/${expectedLen} octets)`);
       }
-    });
+
+      this.peerHealth.recordSuccess(remotePeerId);
+      return data;
+    } catch (err) {
+      this.peerHealth.recordFailure(remotePeerId);
+      // Tear down stalled link on timeout so next chunk doesn't inherit broken SCTP queue
+      this.closePeer(remotePeerId, 'Réception P2P interrompue');
+      throw err;
+    }
   }
 
   private async fetchChunkFromHost(
     file: SharedFileMeta,
     chunkIndex: number,
-    useRangeEndpoint: boolean
+    preferRangeEndpoint: boolean
   ): Promise<ArrayBuffer> {
-    if (useRangeEndpoint) {
-      const start = chunkIndex * file.chunkSize;
-      const end = Math.min(file.size - 1, start + file.chunkSize - 1);
-      const res = await fetch(`/api/files/${encodeURIComponent(file.id)}/stream`, {
-        headers: {
-          Authorization: `Bearer ${this.token}`,
-          Range: `bytes=${start}-${end}`,
-        },
-      });
-      if (!res.ok) {
-        throw new Error(`Erreur HTTP Range (${res.status})`);
-      }
-      return res.arrayBuffer();
-    }
+    const expectedLen = getExpectedChunkLength(file, chunkIndex);
+    const start = chunkIndex * file.chunkSize;
+    const end = Math.min(file.size - 1, start + file.chunkSize - 1);
 
-    const res = await fetch(`/api/files/${encodeURIComponent(file.id)}/chunk/${chunkIndex}`, {
-      headers: {
-        Authorization: `Bearer ${this.token}`,
+    return executeWithTimeoutAndRetry(
+      async (signal, attempt) => {
+        // Alternate between Range endpoint and /chunk/:index on retry for maximum resilience
+        const useRange = attempt % 2 === 0 ? preferRangeEndpoint : !preferRangeEndpoint;
+
+        const res = useRange
+          ? await fetch(hubUrl(`/api/files/${encodeURIComponent(file.id)}/stream`), {
+              headers: {
+                Authorization: `Bearer ${this.token}`,
+                Range: `bytes=${start}-${end}`,
+              },
+              cache: 'no-store',
+              signal,
+            })
+          : await fetch(hubUrl(`/api/files/${encodeURIComponent(file.id)}/chunk/${chunkIndex}`), {
+              headers: {
+                Authorization: `Bearer ${this.token}`,
+              },
+              cache: 'no-store',
+              signal,
+            });
+
+        if (!res.ok) {
+          throw new Error(`Erreur HTTP ${useRange ? 'Range' : 'chunk'} (${res.status})`);
+        }
+
+        const buf = await res.arrayBuffer();
+        if (expectedLen > 0 && buf.byteLength !== expectedLen) {
+          throw new Error(
+            `Bloc HTTP tronqué (chunk #${chunkIndex} : ${buf.byteLength}/${expectedLen} octets)`
+          );
+        }
+        return buf;
       },
-    });
-    if (!res.ok) {
-      throw new Error(`Erreur HTTP chunk (${res.status})`);
-    }
-    return res.arrayBuffer();
+      {
+        timeoutMs: DEFAULT_HTTP_CHUNK_TIMEOUT_MS,
+        maxRetries: DEFAULT_HTTP_MAX_RETRIES,
+        isAborted: () => this.destroyed,
+      }
+    );
   }
 
   private requestAssignment(fileId: string): Promise<ChunkAssignmentPlan> {
     return new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error('Délai de coordination dépassé')), 5000);
+      const timeout = setTimeout(() => reject(new Error('Délai de coordination dépassé')), 4000);
       this.socket.emit(
         'swarm:request-assignment',
         { fileId },
@@ -516,6 +700,10 @@ export class HybridTransferEngine {
   }
 
   async downloadFile(file: SharedFileMeta): Promise<void> {
+    if (this.inProgressFileIds.has(file.id)) return;
+    this.inProgressFileIds.add(file.id);
+    void this.acquireWakeLock();
+
     const startedAt = performance.now();
     const useHybrid = file.isChunkedP2P && this.webrtcSupported && !this.forceHttpFallback;
 
@@ -544,38 +732,31 @@ export class HybridTransferEngine {
     };
 
     try {
-      // Direct HTTP Range stream for small files (< 512 Ko) OR ultra-heavy files (> 500 Mo)
-      if (!file.isChunkedP2P) {
-        // Ultra-heavy files (> 20 Mo direct): stream straight to disk via browser download manager (0 RAM buffering, pause/resume via RFC 7233 Range)
-        if (file.size > 20 * 1024 * 1024) {
-          const streamUrl = `/api/files/${encodeURIComponent(file.id)}/stream?token=${encodeURIComponent(this.token)}`;
-          const a = document.createElement('a');
-          a.href = streamUrl;
-          a.download = file.name;
-          a.rel = 'noopener';
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
+      // Synchronous native stream download BEFORE any `await` so user gesture is preserved
+      // and browsers/Electron/Android save straight into Téléchargements on the initial click.
+      if (
+        shouldUseImmediateStreamDownload({
+          isChunkedP2P: file.isChunkedP2P,
+          webrtcSupported: this.webrtcSupported,
+          forceHttpFallback: this.forceHttpFallback,
+          isNativeApp: isNativeCapacitorApp(),
+        })
+      ) {
+        const streamUrl = hubUrl(
+          `/api/files/${encodeURIComponent(file.id)}/stream?token=${encodeURIComponent(this.token)}`
+        );
+        const a = document.createElement('a');
+        a.href = streamUrl;
+        a.download = file.name;
+        a.rel = 'noopener';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
 
-          state.bytesReceived = file.size;
-          state.bytesFromHost = file.size;
-          state.completedChunks = 1;
-          state.downloadUrl = streamUrl;
-          state.status = 'completed';
-          this.emitProgress(state);
-          return;
-        }
-
-        const res = await fetch(`/api/files/${encodeURIComponent(file.id)}/stream`, {
-          headers: { Authorization: `Bearer ${this.token}` },
-        });
-        if (!res.ok) throw new Error(`Téléchargement refusé (${res.status})`);
-        const blob = await res.blob();
-        state.bytesReceived = blob.size;
-        state.bytesFromHost = blob.size;
-        state.completedChunks = 1;
-        updateSpeed();
-        state.downloadUrl = this.triggerBrowserDownload(blob, file.name);
+        state.bytesReceived = file.size;
+        state.bytesFromHost = file.size;
+        state.completedChunks = Math.max(1, state.totalChunks);
+        state.downloadUrl = streamUrl;
         state.status = 'completed';
         this.emitProgress(state);
         return;
@@ -586,7 +767,6 @@ export class HybridTransferEngine {
       if (useHybrid) {
         try {
           plan = await this.requestAssignment(file.id);
-          // Merge initial peer sources into local map
           for (const [chunkStr, peerIds] of Object.entries(plan.peerSources)) {
             const idx = Number(chunkStr);
             for (const pid of peerIds) {
@@ -612,16 +792,18 @@ export class HybridTransferEngine {
       }
 
       const activePeerIds = new Set<string>();
-      const concurrency = 3;
+      // 2 parallel workers avoids saturating consumer 2.4GHz Wi-Fi APs when 4+ devices download at once
+      const concurrency = 2;
       let cursor = 0;
 
       const worker = async () => {
         while (cursor < orderedQueue.length && !this.destroyed) {
           const chunkIndex = orderedQueue[cursor++];
+          const expectedLen = getExpectedChunkLength(file, chunkIndex);
 
-          // Already cached in IndexedDB?
+          // Already cached and valid size in IndexedDB?
           const existing = await this.storage.getChunk(file.id, chunkIndex);
-          if (existing) {
+          if (existing && (expectedLen === 0 || existing.byteLength === expectedLen)) {
             state.completedChunks += 1;
             state.bytesReceived += existing.byteLength;
             updateSpeed();
@@ -633,24 +815,34 @@ export class HybridTransferEngine {
           let chunkData: ArrayBuffer | null = null;
           let sourcePeerId: string | null = null;
 
-          // If not in our disjoint host batch and WebRTC is active, try classmates first!
-          if (!initialHostSet.has(chunkIndex) && useHybrid && state.mode !== 'http_fallback') {
-            const owners = this.getKnownPeersForChunk(file.id, chunkIndex);
-            for (const peerId of owners) {
+          // Endgame Rescue: in the final 5% (or <= 3 chunks), skip slow P2P attempts so transfers NEVER freeze at 97%
+          const inEndgame = isEndgamePhase(state.completedChunks, file.totalChunks);
+
+          if (
+            !initialHostSet.has(chunkIndex) &&
+            !inEndgame &&
+            useHybrid &&
+            state.mode !== 'http_fallback'
+          ) {
+            const allOwners = this.getKnownPeersForChunk(file.id, chunkIndex);
+            const healthyOwners = this.peerHealth.filterHealthyPeers(allOwners);
+            // Try at most 2 healthy peers per chunk before immediately falling back to Hub HTTP
+            const candidates = healthyOwners.slice(0, 2);
+            for (const peerId of candidates) {
               try {
-                chunkData = await this.fetchChunkFromPeer(peerId, file.id, chunkIndex);
+                chunkData = await this.fetchChunkFromPeer(peerId, file, chunkIndex);
                 sourcePeerId = peerId;
                 activePeerIds.add(peerId);
                 break;
               } catch {
-                // Try next classmate or fallback cleanly to HTTP Range
+                // Cooldown already recorded; try next healthy classmate or fallback cleanly to HTTP
               }
             }
           }
 
-          // Fallback to Host HTTP Chunk / Range Streaming
+          // Reliable Host HTTP Chunk / Range Streaming (with hard timeout + auto-retry)
           if (!chunkData) {
-            const useRange = state.mode === 'http_fallback' || !useHybrid;
+            const useRange = state.mode === 'http_fallback' || !useHybrid || inEndgame;
             chunkData = await this.fetchChunkFromHost(file, chunkIndex, useRange);
             state.bytesFromHost += chunkData.byteLength;
           } else if (sourcePeerId) {
@@ -666,8 +858,8 @@ export class HybridTransferEngine {
           await this.storage.putChunk(file.id, chunkIndex, chunkData);
           this.socket.emit('swarm:have-chunk', { fileId: file.id, chunkIndex });
 
-          state.completedChunks += 1;
-          state.bytesReceived += chunkData.byteLength;
+          state.completedChunks = Math.min(file.totalChunks, state.completedChunks + 1);
+          state.bytesReceived = Math.min(file.size, state.bytesReceived + chunkData.byteLength);
           state.connectedPeersCount = Math.max(
             activePeerIds.size,
             this.getConnectedPeerCount(),
@@ -678,19 +870,79 @@ export class HybridTransferEngine {
         }
       };
 
-      await Promise.all(Array.from({ length: Math.min(concurrency, orderedQueue.length) }, () => worker()));
+      await Promise.all(
+        Array.from({ length: Math.min(concurrency, orderedQueue.length) }, () => worker())
+      );
+
+      if (this.destroyed) return;
+
+      // Final Endgame Integrity Sweep: verify every single chunk 0..totalChunks-1 exists & matches exact byte length
+      for (let i = 0; i < file.totalChunks; i++) {
+        const expectedLen = getExpectedChunkLength(file, i);
+        const stored = await this.storage.getChunk(file.id, i);
+        if (!stored || (expectedLen > 0 && stored.byteLength !== expectedLen)) {
+          const repaired = await this.fetchChunkFromHost(file, i, true);
+          await this.storage.putChunk(file.id, i, repaired);
+          state.bytesFromHost += repaired.byteLength;
+        }
+      }
+      state.completedChunks = file.totalChunks;
+      state.bytesReceived = file.size;
 
       state.status = 'assembling';
       this.emitProgress(state);
 
-      const assembledBlob = await this.storage.assembleBlob(file.id, file.totalChunks, file.mimeType);
+      let assembledBlob = await this.storage.assembleBlob(file.id, file.totalChunks, file.mimeType);
+
+      // End-to-end cryptographic SHA-256 integrity check (auto-recovers via Hub HTTP Range if a P2P chunk was corrupted)
+      if (file.sha256) {
+        const p2pValid = await verifyBlobSha256(assembledBlob, file.sha256);
+        if (p2pValid) {
+          state.integrityVerified = true;
+        } else {
+          await this.storage.clearFile(file.id, file.totalChunks);
+          state.mode = 'http_fallback';
+          state.status = 'fallback_http';
+          state.integrityRetried = true;
+          this.emitProgress(state);
+
+          assembledBlob = await executeWithTimeoutAndRetry(
+            async (signal) => {
+              const repairRes = await fetch(hubUrl(`/api/files/${encodeURIComponent(file.id)}/stream`), {
+                headers: { Authorization: `Bearer ${this.token}` },
+                cache: 'no-store',
+                signal,
+              });
+              if (!repairRes.ok) {
+                throw new Error('Échec de réparation HTTP après erreur d’intégrité SHA-256.');
+              }
+              return repairRes.blob();
+            },
+            { timeoutMs: 60_000, maxRetries: 2, isAborted: () => this.destroyed }
+          );
+
+          const repairedValid = await verifyBlobSha256(assembledBlob, file.sha256);
+          if (!repairedValid) {
+            throw new Error('Intégrité SHA-256 invalide même après re-téléchargement depuis le Hub.');
+          }
+          state.bytesFromHost += assembledBlob.size;
+          state.integrityVerified = true;
+        }
+      }
+
+      if (assembledBlob.size <= 150 * 1024 * 1024) {
+        this.downloadedBlobs.set(file.id, assembledBlob);
+      }
       state.downloadUrl = this.triggerBrowserDownload(assembledBlob, file.name);
-      state.status = this.webrtcSupported && !this.forceHttpFallback ? 'seeding' : 'completed';
+      state.status =
+        this.webrtcSupported && !this.forceHttpFallback && !state.integrityRetried
+          ? 'seeding'
+          : 'completed';
       updateSpeed();
       this.emitProgress(state);
 
       // Notify server of finished download for classroom counter
-      fetch(`/api/files/${encodeURIComponent(file.id)}/complete`, {
+      fetch(hubUrl(`/api/files/${encodeURIComponent(file.id)}/complete`), {
         method: 'POST',
         headers: { Authorization: `Bearer ${this.token}` },
       }).catch(() => undefined);
@@ -698,6 +950,9 @@ export class HybridTransferEngine {
       state.status = 'error';
       state.errorMessage = err instanceof Error ? err.message : 'Erreur de transfert';
       this.emitProgress(state);
+    } finally {
+      this.inProgressFileIds.delete(file.id);
+      void this.releaseWakeLockIfIdle();
     }
   }
 
@@ -720,15 +975,26 @@ export class HybridTransferEngine {
     return unique.size;
   }
 
-  private closePeer(remotePeerId: string): void {
+  private closePeer(remotePeerId: string, reason = 'Pair fermé'): void {
     const link = this.peers.get(remotePeerId);
-    if (!link) return;
-    this.peers.delete(remotePeerId);
-    try {
-      link.dc?.close();
-      link.pc.close();
-    } catch {
-      // ignore
+    if (link) {
+      this.peers.delete(remotePeerId);
+      link.rejectReady(new Error(reason));
+      try {
+        link.dc?.close();
+        link.pc.close();
+      } catch {
+        // ignore
+      }
+    }
+
+    // Reject any in-flight chunk requests targeting this closed/sleeping peer immediately
+    for (const [reqId, pending] of this.pendingRequests.entries()) {
+      if (pending.remotePeerId === remotePeerId) {
+        clearTimeout(pending.timer);
+        this.pendingRequests.delete(reqId);
+        pending.reject(new Error(reason));
+      }
     }
   }
 
@@ -736,6 +1002,7 @@ export class HybridTransferEngine {
     this.destroyed = true;
     this.socket.off('swarm:peer-has-chunk', this.handlePeerHasChunk);
     this.socket.off('swarm:peer-left', this.handlePeerLeft);
+    this.socket.off('swarm:peer-sleeping', this.handlePeerSleeping);
     this.socket.off('webrtc:offer', this.handleRemoteOffer);
     this.socket.off('webrtc:answer', this.handleRemoteAnswer);
     this.socket.off('webrtc:ice', this.handleRemoteIce);
@@ -747,7 +1014,10 @@ export class HybridTransferEngine {
     this.pendingRequests.clear();
 
     for (const peerId of Array.from(this.peers.keys())) {
-      this.closePeer(peerId);
+      this.closePeer(peerId, 'Session fermée');
     }
+    this.inProgressFileIds.clear();
+    void this.releaseWakeLockIfIdle();
+    this.downloadedBlobs.clear();
   }
 }

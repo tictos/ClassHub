@@ -1,0 +1,257 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
+export type ReleasePlatformId = 'android' | 'win-x64' | 'win-arm64';
+
+export type ReleaseArtifactKind = 'binary' | 'android_studio' | 'unavailable';
+
+export interface ReleaseArtifactItem {
+  id: ReleasePlatformId;
+  platform: 'android' | 'windows';
+  title: string;
+  archLabel: string;
+  kind: ReleaseArtifactKind;
+  filename: string | null;
+  downloadUrl: string | null;
+  sizeBytes: number | null;
+  sha256: string | null;
+  offlineCapable: boolean;
+  canHostHub: boolean;
+  summary: string;
+  installSteps: string[];
+  firstLaunchCommand?: string;
+  buildCommand?: string;
+}
+
+export interface ReleaseCatalogResponse {
+  version: string;
+  generatedAt: string;
+  items: ReleaseArtifactItem[];
+}
+
+interface ManifestData {
+  version?: string;
+  files?: Record<string, { sizeBytes: number; sha256: string }>;
+}
+
+const SAFE_RELEASE_FILENAME = /^[a-zA-Z0-9._-]{3,160}$/;
+
+function readManifest(dir: string): ManifestData | null {
+  const manifestPath = path.join(dir, 'manifest.json');
+  try {
+    if (!fs.existsSync(manifestPath)) return null;
+    return JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as ManifestData;
+  } catch {
+    return null;
+  }
+}
+
+function findFirstMatch(
+  dir: string,
+  patterns: RegExp[],
+  manifest: ManifestData | null
+): { filename: string; sizeBytes: number; sha256: string | null } | null {
+  if (!fs.existsSync(dir)) return null;
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(dir);
+  } catch {
+    return null;
+  }
+
+  for (const pattern of patterns) {
+    const matched = entries.find((name) => SAFE_RELEASE_FILENAME.test(name) && pattern.test(name));
+    if (matched) {
+      const fullPath = path.join(dir, matched);
+      try {
+        const stat = fs.statSync(fullPath);
+        if (stat.isFile() && stat.size > 0) {
+          const manifestEntry = manifest?.files?.[matched];
+          const sha256 =
+            manifestEntry && manifestEntry.sizeBytes === stat.size ? manifestEntry.sha256 : null;
+          return { filename: matched, sizeBytes: stat.size, sha256 };
+        }
+      } catch {
+        // continue
+      }
+    }
+  }
+  return null;
+}
+
+export function getReleasesDirectory(projectRoot: string = process.cwd()): string {
+  const releasesDir = path.resolve(projectRoot, 'releases');
+  if (fs.existsSync(releasesDir)) return releasesDir;
+  return path.resolve(projectRoot, 'dist-electron');
+}
+
+export function resolveSafeReleasePath(
+  filename: string,
+  releasesDir: string = getReleasesDirectory()
+): { filePath: string; sizeBytes: number } | null {
+  if (
+    !SAFE_RELEASE_FILENAME.test(filename) ||
+    filename.includes('..') ||
+    filename === 'manifest.json' ||
+    /android[-_]studio\.zip$/i.test(filename) ||
+    /android[-_]project\.tar\.gz$/i.test(filename)
+  ) {
+    return null;
+  }
+  const normalizedRoot = path.resolve(releasesDir);
+  const candidate = path.resolve(normalizedRoot, filename);
+  if (!candidate.startsWith(normalizedRoot + path.sep)) {
+    return null;
+  }
+  try {
+    const stat = fs.statSync(candidate);
+    if (!stat.isFile() || stat.size <= 0) return null;
+    return { filePath: candidate, sizeBytes: stat.size };
+  } catch {
+    return null;
+  }
+}
+
+export function buildReleaseCatalog(
+  releasesDir: string = getReleasesDirectory(),
+  version = '1.0.0'
+): ReleaseCatalogResponse {
+  const manifest = readManifest(releasesDir);
+
+  const androidApk = findFirstMatch(
+    releasesDir,
+    [/^ClassMesh-P2P-.*android.*\.apk$/i, /^app-(release|debug)\.apk$/i, /\.apk$/i],
+    manifest
+  );
+
+  const winX64 = findFirstMatch(
+    releasesDir,
+    [/^ClassMesh-P2P-.*-win-x64(?:-Setup)?\.exe$/i, /^ClassMesh-P2P-.*-win-x64\.zip$/i],
+    manifest
+  );
+  const winArm64 = findFirstMatch(
+    releasesDir,
+    [/^ClassMesh-P2P-.*-win-arm64(?:-Setup)?\.exe$/i, /^ClassMesh-P2P-.*-win-arm64\.zip$/i],
+    manifest
+  );
+
+  const toUrl = (match: { filename: string } | null) =>
+    match ? `/api/releases/download/${encodeURIComponent(match.filename)}` : null;
+
+  const items: ReleaseArtifactItem[] = [
+    {
+      id: 'android',
+      platform: 'android',
+      title: androidApk
+        ? 'Android (APK prêt à installer)'
+        : 'Android — Application Mobile (Test Google Play)',
+      archLabel: androidApk
+        ? 'APK universel hors-ligne'
+        : 'Android 8+ · Phase de test Google Play',
+      kind: androidApk ? 'binary' : 'unavailable',
+      filename: androidApk?.filename ?? null,
+      downloadUrl: toUrl(androidApk),
+      sizeBytes: androidApk?.sizeBytes ?? null,
+      sha256: androidApk?.sha256 ?? null,
+      offlineCapable: true,
+      canHostHub: false,
+      summary: androidApk
+        ? 'Fichier APK compilé prêt à transférer et installer directement sur vos téléphones Android.'
+        : 'L’application mobile Android est disponible via le programme de test Google Play.',
+      installSteps: androidApk
+        ? [
+            'Transférez le fichier .apk sur vos téléphones Android puis ouvrez-le pour l’installer.',
+            'Connectez-vous au Wi-Fi du Hub local pour récupérer les fichiers hors-ligne.',
+          ]
+        : [
+            'Si vous n’êtes pas encore inscrit comme testeur, renseignez votre email dans le formulaire d’inscription.',
+            'Ouvrez ensuite le lien Google Play Test pour installer ClassMesh P2P sur Android.',
+          ],
+    },
+  ];
+
+  const isWinX64Exe = Boolean(winX64?.filename.toLowerCase().endsWith('.exe'));
+  items.push({
+    id: 'win-x64',
+    platform: 'windows',
+    title: 'Windows PC — AMD / Intel (64 bits · x64)',
+    archLabel: winX64
+      ? isWinX64Exe
+        ? 'x86_64 (AMD / Intel) · Installateur Setup (.exe) avec icône Bureau'
+        : 'x86_64 (AMD / Intel) · ZIP vérifié (ClassMesh P2P.exe)'
+      : 'x86_64 (AMD / Intel) · Installateur Setup (.exe) — Compilation requise',
+    kind: winX64 ? 'binary' : 'unavailable',
+    filename: winX64?.filename ?? null,
+    downloadUrl: toUrl(winX64),
+    sizeBytes: winX64?.sizeBytes ?? null,
+    sha256: winX64?.sha256 ?? null,
+    offlineCapable: true,
+    canHostHub: true,
+    summary: winX64
+      ? isWinX64Exe
+        ? 'Installateur Windows 10/11 (AMD & Intel) sans droit administrateur requis. Crée automatiquement l’icône ClassMesh P2P sur le Bureau avec serveur Hub hors-ligne intégré.'
+        : 'Version autonome Windows 10/11 pour processeurs AMD et Intel (64 bits) avec serveur Hub local intégré + Wi-Fi Direct hors-ligne.'
+      : 'L’installateur Windows x64 (.exe) n’est pas encore présent dans le dossier releases/ de cette instance. Compilez-le avec « npm run build:windows » ou configurez un lien GitHub Releases.',
+    installSteps: winX64
+      ? isWinX64Exe
+        ? [
+            'Ouvrez le fichier Setup (.exe) téléchargé puis cliquez sur Suivant → Installer (aucun droit administrateur requis).',
+            'Une icône « ClassMesh P2P » est créée automatiquement sur votre Bureau et dans le Menu Démarrer.',
+            'Autorisez l’accès sur les Réseaux privés si le pare-feu Windows affiche une alerte.',
+          ]
+        : [
+            'Extrayez l’archive .zip puis double-cliquez sur « ClassMesh P2P.exe » (aucun Node.js ni droit administrateur requis).',
+            'Autorisez l’accès sur les Réseaux privés si le pare-feu Windows affiche une alerte.',
+          ]
+      : [
+          'Exécutez « npm run build:windows » sur ce serveur pour générer ClassMesh-P2P-win-x64-Setup.exe dans releases/.',
+          'Ou renseignez VITE_WINDOWS_X64_URL vers votre fichier .exe publié sur GitHub Releases.',
+        ],
+    buildCommand: 'npm run build:windows',
+  });
+
+  const isWinArmExe = Boolean(winArm64?.filename.toLowerCase().endsWith('.exe'));
+  items.push({
+    id: 'win-arm64',
+    platform: 'windows',
+    title: 'Windows PC — Architecture ARM (ARM64)',
+    archLabel: winArm64
+      ? isWinArmExe
+        ? 'ARM64 (Snapdragon / Surface ARM) · Installateur Setup (.exe) avec icône Bureau'
+        : 'ARM64 (Snapdragon / Surface ARM) · ZIP vérifié (ClassMesh P2P.exe)'
+      : 'ARM64 (Snapdragon / Surface ARM) · Installateur Setup (.exe) — Compilation requise',
+    kind: winArm64 ? 'binary' : 'unavailable',
+    filename: winArm64?.filename ?? null,
+    downloadUrl: toUrl(winArm64),
+    sizeBytes: winArm64?.sizeBytes ?? null,
+    sha256: winArm64?.sha256 ?? null,
+    offlineCapable: true,
+    canHostHub: true,
+    summary: winArm64
+      ? isWinArmExe
+        ? 'Installateur natif Windows 11 ARM64 (Snapdragon X, Surface Pro X) sans droit administrateur requis. Crée l’icône ClassMesh P2P sur le Bureau.'
+        : 'Binaire natif Windows 11 ARM64 pour PC à processeur ARM (Snapdragon X, Surface Pro X) avec serveur Hub local intégré 100 % hors-ligne.'
+      : 'L’installateur Windows ARM64 (.exe) n’est pas encore présent dans le dossier releases/ de cette instance. Compilez-le avec « npm run build:windows » ou configurez un lien GitHub Releases.',
+    installSteps: winArm64
+      ? isWinArmExe
+        ? [
+            'Ouvrez le fichier Setup (.exe) téléchargé puis suivez l’assistant d’installation.',
+            'Lancez « ClassMesh P2P » depuis le raccourci créé sur votre Bureau.',
+          ]
+        : [
+            'Extrayez l’archive .zip puis double-cliquez sur « ClassMesh P2P.exe ».',
+            'Autorisez le port 3000 dans le pare-feu Windows pour les réseaux privés.',
+          ]
+      : [
+          'Exécutez « npm run build:windows » sur ce serveur pour générer ClassMesh-P2P-win-arm64-Setup.exe dans releases/.',
+          'Ou renseignez VITE_WINDOWS_ARM64_URL vers votre fichier .exe publié sur GitHub Releases.',
+        ],
+    buildCommand: 'npm run build:windows',
+  });
+
+  return {
+    version: manifest?.version || version,
+    generatedAt: new Date().toISOString(),
+    items,
+  };
+}

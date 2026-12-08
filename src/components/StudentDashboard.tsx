@@ -5,9 +5,9 @@ import {
   FileArchive,
   FileText,
   HardDriveDownload,
+  KeyRound,
   Laptop,
-  Network,
-  Radio,
+  ShieldCheck,
   Upload,
 } from 'lucide-react';
 import type {
@@ -24,19 +24,34 @@ import {
   getOSLabel,
   isFileRecommendedForOS,
 } from '../utils/osDetect.ts';
+import { shouldShowTopologyView } from '../utils/swarmTopologyLayout.ts';
+import {
+  CascadeRelayPanel,
+  type ActiveAndroidRelayInfo,
+  type RelayActivationResult,
+} from './CascadeRelayPanel.tsx';
+import { SwarmVisualizer } from './SwarmVisualizer.tsx';
 
 interface StudentDashboardProps {
   session: SessionInfo;
   clientOs: TargetOS;
+  isNativeApp?: boolean;
+  isDark: boolean;
   files: SharedFileMeta[];
   dropbox: DropboxState;
   telemetry: SwarmTelemetry;
   transfers: Record<string, TransferProgressState>;
   webrtcSupported: boolean;
   forceHttpFallback: boolean;
+  activeAndroidRelay?: ActiveAndroidRelayInfo | null;
   onToggleHttpFallback: (enabled: boolean) => void;
   onDownloadFile: (file: SharedFileMeta) => Promise<void>;
   onSubmitHomework: (file: File, note: string) => Promise<void>;
+  onActivateRelay?: (readyFiles: SharedFileMeta[]) => Promise<RelayActivationResult>;
+  onStopAndroidRelay?: () => Promise<void>;
+  onUpgradeToTeacher?: (pin: string, displayName?: string) => Promise<void>;
+  onOpenDownloads?: () => void;
+  dynamicDownloadLabel?: string;
 }
 
 const OS_TABS: Array<{ id: TargetOS | 'recommended'; label: string }> = [
@@ -51,22 +66,37 @@ const OS_TABS: Array<{ id: TargetOS | 'recommended'; label: string }> = [
 export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   session,
   clientOs,
+  isNativeApp = false,
+  isDark,
   files,
   dropbox,
   telemetry,
   transfers,
   webrtcSupported,
   forceHttpFallback,
+  activeAndroidRelay = null,
   onToggleHttpFallback,
   onDownloadFile,
   onSubmitHomework,
+  onActivateRelay,
+  onStopAndroidRelay,
+  onUpgradeToTeacher,
+  onOpenDownloads,
+  dynamicDownloadLabel,
 }) => {
+  const canShowTopology = shouldShowTopologyView({ isNativeApp, clientOs });
   const [filterMode, setFilterMode] = useState<TargetOS | 'recommended'>('recommended');
   const hwInputRef = useRef<HTMLInputElement | null>(null);
   const [hwFile, setHwFile] = useState<File | null>(null);
   const [hwNote, setHwNote] = useState('');
   const [hwStatus, setHwStatus] = useState<'idle' | 'submitting' | 'sent' | 'error'>('idle');
   const [hwMessage, setHwMessage] = useState<string | null>(null);
+
+  const [teacherUnlockOpen, setTeacherUnlockOpen] = useState(false);
+  const [teacherPinInput, setTeacherPinInput] = useState('');
+  const [teacherNameInput, setTeacherNameInput] = useState('');
+  const [teacherUnlockBusy, setTeacherUnlockBusy] = useState(false);
+  const [teacherUnlockError, setTeacherUnlockError] = useState<string | null>(null);
 
   const recommendedInstallers = useMemo(
     () => files.filter((f) => f.category === 'software' && isFileRecommendedForOS(f, clientOs)),
@@ -100,6 +130,29 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
     } catch (err) {
       setHwStatus('error');
       setHwMessage(err instanceof Error ? err.message : 'Erreur lors du dépôt.');
+    }
+  };
+
+  const handleTeacherUnlockSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onUpgradeToTeacher) return;
+    const cleanedPin = teacherPinInput.replace(/\s+/g, '');
+    if (!/^\d{4,8}$/.test(cleanedPin)) {
+      setTeacherUnlockError(
+        'Saisissez le code PIN Professeur numérique affiché sur l’appareil Hôte.'
+      );
+      return;
+    }
+    setTeacherUnlockBusy(true);
+    setTeacherUnlockError(null);
+    try {
+      await onUpgradeToTeacher(cleanedPin, teacherNameInput.trim() || undefined);
+    } catch (err) {
+      setTeacherUnlockError(
+        err instanceof Error ? err.message : 'Code PIN Professeur invalide.'
+      );
+    } finally {
+      setTeacherUnlockBusy(false);
     }
   };
 
@@ -146,21 +199,6 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 <span>{getOSLabel(file.targetOs)}</span>
                 <span aria-hidden="true">·</span>
                 <span className="font-mono tabular-nums">{formatBytes(file.size)}</span>
-                {file.isChunkedP2P ? (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-mono tabular-nums">
-                      {file.totalChunks} chunks P2P
-                    </span>
-                  </>
-                ) : file.size > 500 * 1024 * 1024 ? (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-mono tabular-nums">
-                      Flux direct HTTP Range (reprise auto)
-                    </span>
-                  </>
-                ) : null}
               </div>
             </div>
           </div>
@@ -173,7 +211,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 className="inline-flex items-center justify-center gap-2 rounded-lg border border-emerald-600/40 bg-emerald-50 dark:bg-emerald-950/50 px-4 py-2.5 text-xs font-semibold text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 transition-colors min-h-[44px] w-full sm:w-auto"
               >
                 <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
-                Enregistrer à nouveau
+                Retélécharger
               </a>
             ) : (
               <button
@@ -190,7 +228,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
           </div>
         </div>
 
-        {/* Detailed Hybrid P2P / HTTP Transfer Progress Bar */}
+        {/* Clean Transfer Progress Bar */}
         {progress && progress.status !== 'idle' && (
           <div className="mt-4 pt-3.5 border-t border-slate-200 dark:border-slate-800 space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -198,26 +236,24 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 {progress.status === 'error'
                   ? progress.errorMessage || 'Erreur de téléchargement'
                   : progress.status === 'assembling'
-                    ? 'Assemblage local du fichier (IndexedDB)…'
-                    : progress.status === 'seeding'
-                      ? `Terminé (${formatSpeed(progress.speedBytesPerSec)}) · En partage P2P pour la classe`
-                      : progress.status === 'completed'
-                        ? !file.isChunkedP2P && file.size > 20 * 1024 * 1024
-                          ? 'Téléchargement lancé dans votre navigateur (flux direct HTTP Range · reprise prise en charge)'
-                          : `Téléchargement terminé (${formatSpeed(progress.speedBytesPerSec)})`
-                        : progress.connectedPeersCount > 0 && progress.mode === 'hybrid_p2p'
-                          ? `Téléchargement à ${formatSpeed(progress.speedBytesPerSec)} via ${progress.connectedPeersCount} pair(s) en classe`
-                          : progress.mode === 'http_fallback'
-                            ? `Téléchargement à ${formatSpeed(progress.speedBytesPerSec)} · Fallback HTTP Range`
-                            : `Téléchargement à ${formatSpeed(progress.speedBytesPerSec)} · Hub local + WebRTC prêt`}
+                    ? 'Finalisation du fichier…'
+                    : isDone
+                      ? 'Enregistré dans Téléchargements'
+                      : `Téléchargement · ${formatSpeed(progress.speedBytesPerSec)}`}
               </span>
 
-              <span className="font-mono text-slate-600 dark:text-slate-400 tabular-nums">
-                {progress.completedChunks}/{progress.totalChunks} chunks · {pct} %
+              <span className="inline-flex items-center gap-2 font-mono text-slate-600 dark:text-slate-400 tabular-nums">
+                {progress.integrityVerified && (
+                  <span className="inline-flex items-center gap-1 font-sans font-semibold text-emerald-700 dark:text-emerald-400">
+                    <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                    Vérifié
+                  </span>
+                )}
+                <span>{isDone ? '100 %' : `${pct} %`}</span>
               </span>
             </div>
 
-            <div className="h-2.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+            <div className="h-2 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
               <div
                 className={`h-full rounded-full transition-all duration-150 ${
                   progress.status === 'error'
@@ -230,20 +266,6 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 }`}
                 style={{ width: `${isDone ? 100 : Math.max(pct, 4)}%` }}
               />
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-              <span>
-                Mode :{' '}
-                {progress.mode === 'hybrid_p2p'
-                  ? 'WebRTC Mesh P2P + Hub'
-                  : progress.mode === 'http_fallback'
-                    ? 'HTTP Range Fallback'
-                    : 'HTTP Direct'}
-              </span>
-              <span>
-                Hub : {formatBytes(progress.bytesFromHost)} · Pairs : {formatBytes(progress.bytesFromPeers)}
-              </span>
             </div>
           </div>
         )}
@@ -272,23 +294,10 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             </p>
           </div>
 
-          {/* P2P Status & Manual HTTP Fallback Toggle */}
-          <div className="flex flex-col items-start sm:items-end gap-2">
-            <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
-              {webrtcSupported && !forceHttpFallback ? (
-                <>
-                  <Network className="w-4 h-4" aria-hidden="true" />
-                  Essaim WebRTC LAN actif
-                </>
-              ) : (
-                <>
-                  <Radio className="w-4 h-4 text-amber-600 dark:text-amber-400" aria-hidden="true" />
-                  <span className="text-amber-700 dark:text-amber-400">
-                    Mode Fallback HTTP Range actif
-                  </span>
-                </>
-              )}
-            </div>
+          <div className="flex flex-col items-start sm:items-end gap-1.5">
+            <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+              {webrtcSupported && !forceHttpFallback ? 'Transfert rapide actif' : 'Téléchargement HTTP direct'}
+            </span>
 
             <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400 cursor-pointer">
               <input
@@ -297,7 +306,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 onChange={(e) => onToggleHttpFallback(e.target.checked)}
                 className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
               />
-              Forcer le repli HTTP classique
+              Mode compatibilité HTTP
             </label>
           </div>
         </div>
@@ -333,7 +342,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
           <div
             role="tablist"
             aria-label="Filtrer par système"
-            className="flex items-center gap-1 overflow-x-auto p-1 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
+            className="flex items-center gap-1 max-w-full overflow-x-auto p-1 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
           >
             {OS_TABS.map((tab) => {
               const active = filterMode === tab.id;
@@ -369,6 +378,33 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
           </div>
         )}
       </section>
+
+      {canShowTopology && (
+        <div className="hidden md:block">
+          <SwarmVisualizer
+            telemetry={telemetry}
+            isDark={isDark}
+            showKpiStrip={false}
+            showDevicesTable={false}
+            compact
+            title="Topologie des transferts en direct"
+            currentPeerId={session.peerId}
+          />
+        </div>
+      )}
+
+      {/* 1-Click Wave 2 Cascade Relay Handover */}
+      <CascadeRelayPanel
+        mode="student"
+        isNativeApp={isNativeApp}
+        files={files}
+        transfers={transfers}
+        activeAndroidRelay={activeAndroidRelay}
+        onActivateRelay={onActivateRelay}
+        onStopAndroidRelay={onStopAndroidRelay}
+        onOpenDownloads={onOpenDownloads}
+        dynamicDownloadLabel={dynamicDownloadLabel}
+      />
 
       {/* Homework Submission Box */}
       <section
@@ -408,14 +444,14 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 <span className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
                   Fichier à rendre (max 100 Mo)
                 </span>
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center gap-2.5 sm:gap-3">
                   <label
                     htmlFor="student-homework-file"
                     className="inline-flex items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 hover:bg-slate-100 dark:hover:bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-900 dark:text-slate-100 cursor-pointer shrink-0 transition-colors"
                   >
                     Choisir un fichier
                   </label>
-                  <span className="text-xs text-slate-600 dark:text-slate-400 truncate">
+                  <span className="text-xs text-slate-600 dark:text-slate-400 truncate min-w-0">
                     {hwFile ? `${hwFile.name} (${formatBytes(hwFile.size)})` : 'Aucun fichier sélectionné'}
                   </span>
                 </div>
@@ -467,7 +503,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             <button
               type="submit"
               disabled={hwStatus === 'submitting'}
-              className="inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 px-5 py-2.5 text-sm font-semibold text-white transition-colors cursor-pointer min-h-[44px]"
+              className="inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 px-5 py-2.5 text-sm font-semibold text-white transition-colors cursor-pointer min-h-[44px] w-full sm:w-auto"
             >
               <Upload className="w-4 h-4" aria-hidden="true" />
               {hwStatus === 'submitting' ? 'Envoi en cours…' : 'Déposer mon devoir'}
@@ -475,6 +511,108 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
           </form>
         )}
       </section>
+
+      {/* Discreet In-Session Teacher Elevation (publish resources from a second device) */}
+      {onUpgradeToTeacher && (
+        <section
+          aria-labelledby="student-teacher-switch-heading"
+          className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="min-w-0">
+              <h2
+                id="student-teacher-switch-heading"
+                className="text-sm font-bold text-slate-950 dark:text-white"
+              >
+                Publier des ressources depuis cet appareil
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                Si un autre poste héberge déjà le Hub, débloquez l’espace Professeur ici sans quitter la session.
+              </p>
+            </div>
+            <button
+              type="button"
+              data-testid="student-open-teacher-unlock-btn"
+              onClick={() => {
+                setTeacherUnlockOpen((prev) => !prev);
+                setTeacherUnlockError(null);
+              }}
+              aria-expanded={teacherUnlockOpen}
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 hover:bg-slate-100 dark:hover:bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap shrink-0 cursor-pointer w-full sm:w-auto"
+            >
+              <KeyRound className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+              {teacherUnlockOpen ? 'Fermer' : 'Passer en mode Professeur'}
+            </button>
+          </div>
+
+          {teacherUnlockOpen && (
+            <form
+              onSubmit={handleTeacherUnlockSubmit}
+              data-testid="student-teacher-unlock-form"
+              className="mt-4 pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3"
+            >
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label
+                    htmlFor="student-teacher-pin-input"
+                    className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    PIN Professeur (affiché sur l’Hôte)
+                  </label>
+                  <input
+                    id="student-teacher-pin-input"
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    value={teacherPinInput}
+                    onChange={(e) =>
+                      setTeacherPinInput(e.target.value.replace(/[^\d\s]/g, '').slice(0, 8))
+                    }
+                    placeholder="Ex. 739204"
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono font-bold tracking-widest text-slate-950 dark:text-white focus:border-amber-600 focus:outline-none focus:ring-2 focus:ring-amber-600/20"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="student-teacher-name-input"
+                    className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    Votre nom (facultatif)
+                  </label>
+                  <input
+                    id="student-teacher-name-input"
+                    type="text"
+                    value={teacherNameInput}
+                    onChange={(e) => setTeacherNameInput(e.target.value)}
+                    maxLength={48}
+                    placeholder="Ex. Prof. Martin"
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-slate-950 dark:text-white focus:border-amber-600 focus:outline-none focus:ring-2 focus:ring-amber-600/20"
+                  />
+                </div>
+              </div>
+
+              {teacherUnlockError && (
+                <div
+                  role="alert"
+                  className="rounded-lg border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/50 px-3 py-2 text-xs font-medium text-red-800 dark:text-red-200"
+                >
+                  {teacherUnlockError}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                data-testid="student-upgrade-teacher-btn"
+                disabled={teacherUnlockBusy}
+                className="inline-flex items-center justify-center gap-2 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-60 px-4 py-2.5 text-xs sm:text-sm font-semibold text-white transition-colors cursor-pointer min-h-[40px] w-full sm:w-auto"
+              >
+                <KeyRound className="w-4 h-4" aria-hidden="true" />
+                {teacherUnlockBusy ? 'Vérification…' : 'Activer le mode Professeur'}
+              </button>
+            </form>
+          )}
+        </section>
+      )}
     </main>
   );
 };

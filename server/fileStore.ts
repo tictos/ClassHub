@@ -35,6 +35,22 @@ export function sanitizeDownloadFilename(name: string): string {
   return base.length > 0 ? base.slice(0, 140) : 'fichier-classmesh.bin';
 }
 
+export function formatContentDisposition(name: string): string {
+  const safeName = sanitizeDownloadFilename(name);
+  const asciiFallback =
+    safeName
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^\x20-\x7E]/g, '_')
+      .replace(/["\\]/g, '_')
+      .trim() || 'fichier-classmesh.bin';
+  const encodedUtf8 = encodeURIComponent(safeName).replace(
+    /['()*!]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`
+  );
+  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`;
+}
+
 interface StoredFileRecord {
   meta: SharedFileMeta;
   diskPath: string;
@@ -180,7 +196,8 @@ export class FileStore {
       }
       fs.writeFileSync(diskPath, buf);
 
-      const sha256Short = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 12);
+      const fullSha256 = crypto.createHash('sha256').update(buf).digest('hex');
+      const sha256Short = fullSha256.slice(0, 12);
       const geometry = computeChunkGeometry(sample.sizeBytes);
 
       const meta: SharedFileMeta = {
@@ -197,6 +214,7 @@ export class FileStore {
         uploadedAt: new Date().toISOString(),
         downloadsCount: 0,
         sha256Short,
+        sha256: fullSha256,
       };
       this.files.set(id, { meta, diskPath });
     }
@@ -217,17 +235,42 @@ export class FileStore {
 
     fs.renameSync(input.tempFilePath, destPath);
 
-    const hash = crypto.createHash('sha256');
-    const fd = fs.openSync(destPath, 'r');
-    try {
-      const sampleBuf = Buffer.alloc(Math.min(input.size, 64 * 1024));
-      if (sampleBuf.length > 0) {
-        fs.readSync(fd, sampleBuf, 0, sampleBuf.length, 0);
-        hash.update(sampleBuf);
+    const SYNC_FULL_HASH_LIMIT_BYTES = 500 * 1024 * 1024;
+    let fullSha256: string | undefined;
+    let sha256Short: string;
+
+    if (input.size <= SYNC_FULL_HASH_LIMIT_BYTES) {
+      const hash = crypto.createHash('sha256');
+      const fd = fs.openSync(destPath, 'r');
+      try {
+        const readBuf = Buffer.allocUnsafe(256 * 1024);
+        let bytesRead = 0;
+        do {
+          bytesRead = fs.readSync(fd, readBuf, 0, readBuf.length, null);
+          if (bytesRead > 0) {
+            hash.update(readBuf.subarray(0, bytesRead));
+          }
+        } while (bytesRead > 0);
+      } finally {
+        fs.closeSync(fd);
       }
-      hash.update(String(input.size));
-    } finally {
-      fs.closeSync(fd);
+      fullSha256 = hash.digest('hex');
+      sha256Short = fullSha256.slice(0, 12);
+    } else {
+      // Multi-GB file: return fast provisional fingerprint immediately and compute full SHA-256 asynchronously
+      const quickHash = crypto.createHash('sha256');
+      const fd = fs.openSync(destPath, 'r');
+      try {
+        const sampleBuf = Buffer.alloc(Math.min(input.size, 64 * 1024));
+        if (sampleBuf.length > 0) {
+          fs.readSync(fd, sampleBuf, 0, sampleBuf.length, 0);
+          quickHash.update(sampleBuf);
+        }
+        quickHash.update(String(input.size));
+      } finally {
+        fs.closeSync(fd);
+      }
+      sha256Short = quickHash.digest('hex').slice(0, 12);
     }
 
     const geometry = computeChunkGeometry(input.size);
@@ -244,11 +287,34 @@ export class FileStore {
       uploadedBy: input.uploadedBy,
       uploadedAt: new Date().toISOString(),
       downloadsCount: 0,
-      sha256Short: hash.digest('hex').slice(0, 12),
+      sha256Short,
+      sha256: fullSha256,
     };
 
     this.files.set(id, { meta, diskPath: destPath });
+
+    if (!fullSha256) {
+      this.computeFullSha256Background(id, destPath);
+    }
+
     return meta;
+  }
+
+  private computeFullSha256Background(fileId: string, diskPath: string): void {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(diskPath, { highWaterMark: 1024 * 1024 });
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('end', () => {
+      const rec = this.files.get(fileId);
+      if (rec) {
+        const digest = hash.digest('hex');
+        rec.meta.sha256 = digest;
+        rec.meta.sha256Short = digest.slice(0, 12);
+      }
+    });
+    stream.on('error', () => {
+      // Ignore if file was purged before background hash finished
+    });
   }
 
   getAvailableDiskBytes(): number | null {

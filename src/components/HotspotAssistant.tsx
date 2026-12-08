@@ -1,8 +1,8 @@
 import React, { useState } from 'react';
-import { CheckCircle2, Router, Wifi } from 'lucide-react';
+import { CheckCircle2, Router, ShieldCheck, Wifi } from 'lucide-react';
 import type { NetworkDiagnosticSummary } from '../types/mesh.ts';
 
-type GuidePlatform = 'windows' | 'macos' | 'linux' | 'router';
+type GuidePlatform = 'ephemeral' | 'windows' | 'linux' | 'router';
 
 interface HotspotAssistantProps {
   diagnostic: NetworkDiagnosticSummary | null;
@@ -17,127 +17,120 @@ const GUIDE_DATA: Record<
     steps: Array<{ title: string; detail: string; tip?: string }>;
   }
 > = {
-  windows: {
-    label: 'Windows 10 / 11',
-    subtitle: 'Point d’accès Wi-Fi Direct autonome créé sans box ni internet (192.168.137.1)',
-    capacity: '8–16 appareils directs (ou 30+ via routeur)',
+  ephemeral: {
+    label: 'Wi-Fi éphémère',
+    subtitle: 'Réseau temporaire à usage unique sans mot de passe personnel ni internet',
+    capacity: '8–12 appareils directs',
     steps: [
       {
-        title: 'Création automatique du Wi-Fi autonome (sans box)',
+        title: 'Sur PC Windows : réseau automatique',
         detail:
-          'Dès le lancement du Hub, ClassMesh démarre automatiquement un point d’accès Wi-Fi Direct standard (DIRECT-CM-ClassMesh) directement depuis la carte Wi-Fi du PC — même sans box Wi-Fi ni internet.',
-        tip: 'Le QR Code Wi-Fi et le mot de passe apparaissent automatiquement dans le tableau de bord Hôte.',
+          'ClassMesh crée un Wi-Fi temporaire (DIRECT-CM-XXXX) avec une clé unique au lancement du Hub.',
+        tip: 'Le réseau disparaît automatiquement à la fermeture.',
       },
       {
-        title: 'Alternative manuelle (Point d’accès sans fil Windows)',
+        title: 'Sur Android : partage local natif',
         detail:
-          'Si votre carte Wi-Fi bloque le Wi-Fi Direct, ouvrez Paramètres → Réseau et Internet → Point d’accès sans fil mobile, choisissez Bande réseau : 5 GHz si disponible et activez le partage.',
+          'L’application crée un point d’accès local temporaire sans consommer votre forfait mobile.',
+        tip: 'Supprimé dès que vous arrêtez le partage.',
       },
       {
-        title: 'Autoriser le port 3000 dans le pare-feu Windows',
+        title: 'Au-delà de 12 appareils',
         detail:
-          'Lors de la première alerte Sécurité Windows, cochez Réseaux privés et autorisez Node.js / ClassMesh P2P. L’adresse 192.168.137.1:3000 est alors accessible à toute la salle.',
+          'Utilisez un routeur de poche sans carte SIM ou activez le mode Relais sur 1 ou 2 téléphones déjà servis.',
       },
     ],
   },
-  macos: {
-    label: 'macOS',
-    subtitle: 'macOS exige une source active pour diffuser un Wi-Fi — 2 méthodes 100 % hors-ligne',
-    capacity: '10–20 appareils en 5 GHz (ou 30+ via routeur)',
+  windows: {
+    label: 'Windows 10 / 11',
+    subtitle: 'Wi-Fi éphémère automatique sur 192.168.137.1',
+    capacity: '8–12 appareils directs',
     steps: [
       {
-        title: 'Méthode la plus simple : Hotspot smartphone (données mobiles coupées)',
+        title: 'Lancer le Wi-Fi éphémère',
         detail:
-          'Coupez les données mobiles (4G/5G) sur un smartphone (Android fonctionne même sans carte SIM), activez son Partage de connexion Wi-Fi, puis connectez ce Mac Hôte et les élèves à ce Wi-Fi.',
-        tip: '0 Mo d’internet consommé : le téléphone sert uniquement de pont Wi-Fi local entre le Mac et la classe.',
+          'Cliquez sur « Créer Wi-Fi éphémère » pour afficher le QR Code et la clé temporaire.',
       },
       {
-        title: 'Faire diffuser le Wi-Fi par le Mac (avec câble USB actif)',
+        title: 'Débloquer le pare-feu Windows',
         detail:
-          'Apple empêche Partage Internet de diffuser un Wi-Fi si la source n’a pas de câble actif (Pont Thunderbolt vide reste invisible). Branchez un téléphone en USB (partage USB activé, même sans internet) puis activez Réglages Système → Général → Partage → Partage Internet vers Wi-Fi.',
-        tip: 'Une fois le lien USB actif, macOS crée immédiatement bridge100 (192.168.2.1) et diffuse le Wi-Fi.',
+          'Si Windows bloque l’accès aux téléphones, utilisez le bouton « Débloquer (port 3000) » dans l’alerte rouge.',
       },
       {
-        title: 'Détection automatique de l’adresse locale',
+        title: 'Renouveler ou fermer',
         detail:
-          'Dès que le Mac obtient son IP locale sur le Hotspot du téléphone ou sur bridge100, ClassMesh met à jour automatiquement l’adresse et le QR Code pour tous les élèves.',
+          'Cliquez sur « Nouveau Wi-Fi » pour changer la clé à tout moment ou fermez l’application pour tout couper.',
       },
     ],
   },
   linux: {
-    label: 'Linux (Ubuntu / Debian)',
-    subtitle: 'Point d’accès Wi-Fi natif NetworkManager (très stable en salle de cours)',
-    capacity: '20–30 appareils selon chipset Wi-Fi',
+    label: 'Linux',
+    subtitle: 'Point d’accès temporaire NetworkManager (10.42.0.1)',
+    capacity: '10–25 appareils',
     steps: [
       {
-        title: 'Activer le Hotspot dans Paramètres Wi-Fi',
+        title: 'Profil temporaire nmcli',
         detail:
-          'Ouvrez Paramètres → Wi-Fi → menu ⋮ → Activer le point d’accès Wi-Fi. Linux crée automatiquement le sous-réseau local 10.42.0.1 sans nécessiter internet.',
+          'ClassMesh génère un profil Wi-Fi éphémère puis le supprime automatiquement en fin de séance.',
       },
       {
-        title: 'Privilégier la bande 5 GHz (mode a)',
+        title: 'Bande 5 GHz recommandée',
         detail:
-          'En terminal ou via nm-connection-editor, éditez le profil Hotspot → onglet Wi-Fi → Bande : A (5 GHz) pour multiplier par 4 le débit de départ.',
-        tip: 'Commande rapide : nmcli con modify Hotspot 802-11-wireless.band a',
+          'La bande 5 GHz offre un débit nettement supérieur pour les gros installateurs.',
+        tip: 'nmcli con modify Hotspot 802-11-wireless.band a',
       },
       {
-        title: 'Ouvrir le port TCP 3000 si UFW est actif',
+        title: 'Pare-feu UFW',
         detail:
-          'Si le pare-feu UFW est activé, autorisez uniquement le réseau local : sudo ufw allow 3000/tcp. Les échanges WebRTC P2P utilisent ensuite les ports UDP locaux.',
+          'Si UFW est actif, autorisez le port du Hub : sudo ufw allow 3000/tcp.',
       },
     ],
   },
   router: {
-    label: 'Routeur de poche (Recommandé 30+)',
-    subtitle: 'Solution la plus fiable pour 25 à 40 élèves simultanés, 100% hors-ligne',
-    capacity: '30–50 appareils simultanés (zéro bridage OS)',
+    label: 'Routeur de poche (30+)',
+    subtitle: 'Recommandé pour 25 à 50 élèves simultanés hors-ligne',
+    capacity: '30–50 appareils',
     steps: [
       {
-        title: 'Brancher le routeur de poche sans câble WAN',
+        title: 'Alimenter le routeur sans SIM',
         detail:
-          'Alimentez un petit routeur Wi-Fi 5/6 (ex: GL.iNet, TP-Link Travel) sur port USB du PC Hôte. Aucune carte SIM ni connexion internet n’est nécessaire.',
+          'Branchez un petit routeur Wi-Fi dédié (ex. GL.iNet) sur un port USB du PC Hôte.',
       },
       {
-        title: 'Connecter le PC Hôte en Ethernet ou Wi-Fi 5 GHz',
+        title: 'Connecter le PC et la classe',
         detail:
-          'Idéalement, reliez le PC Hôte au port LAN RJ45 du routeur pour disposer d’un lien Gigabit dédié, tandis que les élèves se connectent au SSID 5 GHz du routeur.',
+          'Reliez le PC au routeur (câble ou 5 GHz) et faites rejoindre ce Wi-Fi aux élèves.',
       },
       {
-        title: 'Laisser l’essaimage P2P absorber la charge',
+        title: 'Désactiver Client Isolation',
         detail:
-          'Désactivez l’option "AP Isolation / Client Isolation" dans le routeur pour permettre aux navigateurs des élèves d’échanger directement leurs chunks en WebRTC.',
-        tip: 'Important : si Client Isolation est activé, le fallback HTTP Range prend automatiquement le relais.',
+          'Désactivez l’isolation client dans le routeur pour permettre aux élèves d’accéder directement au Hub.',
       },
     ],
   },
 };
 
 export const HotspotAssistant: React.FC<HotspotAssistantProps> = ({ diagnostic }) => {
-  const defaultTab: GuidePlatform =
-    diagnostic?.platform === 'darwin'
-      ? 'macos'
-      : diagnostic?.platform === 'win32'
-        ? 'windows'
-        : 'router';
-
+  const defaultTab: GuidePlatform = 'ephemeral';
   const [selected, setSelected] = useState<GuidePlatform>(defaultTab);
   const current = GUIDE_DATA[selected];
+  void diagnostic;
 
   return (
     <section
       aria-labelledby="hotspot-assistant-heading"
-      className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6"
+      className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6"
     >
-      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 pb-6 border-b border-slate-200 dark:border-slate-800">
+      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 pb-5 border-b border-slate-200 dark:border-slate-800">
         <div>
           <h2
             id="hotspot-assistant-heading"
-            className="text-xl font-bold text-slate-950 dark:text-white"
+            className="text-lg font-bold text-slate-950 dark:text-white"
           >
-            Assistant Hotspot hors-ligne en 3 étapes
+            Guide réseau hors-ligne
           </h2>
-          <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-            Configurez un réseau local rapide pour 20 à 30 appareils sans aucune connexion internet.
+          <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+            Configurez un Wi-Fi local sans accès internet.
           </p>
         </div>
 
@@ -168,42 +161,41 @@ export const HotspotAssistant: React.FC<HotspotAssistantProps> = ({ diagnostic }
         </div>
       </div>
 
-      {/* Platform Summary Strip */}
-      <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-lg bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 px-4 py-3 text-sm">
-        <div className="flex items-center gap-2.5 text-slate-800 dark:text-slate-200">
-          {selected === 'router' ? (
+      {/* Platform Summary Line */}
+      <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300">
+        <div className="flex items-center gap-2">
+          {selected === 'ephemeral' ? (
+            <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" aria-hidden="true" />
+          ) : selected === 'router' ? (
             <Router className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" aria-hidden="true" />
           ) : (
             <Wifi className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" aria-hidden="true" />
           )}
           <span>{current.subtitle}</span>
         </div>
-        <span className="font-mono text-xs font-semibold text-slate-600 dark:text-slate-400 tabular-nums">
-          Capacité conseillée : {current.capacity}
+        <span className="font-mono font-semibold text-slate-500 dark:text-slate-400 tabular-nums">
+          {current.capacity}
         </span>
       </div>
 
       {/* 3 Numbered Steps */}
-      <ol className="mt-6 grid grid-cols-1 md:grid-cols-3 gap-6">
+      <ol className="mt-5 grid grid-cols-1 md:grid-cols-3 gap-5 md:divide-x md:divide-slate-200 dark:md:divide-slate-800">
         {current.steps.map((step, index) => (
           <li
             key={step.title}
-            className="flex flex-col rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/50 p-5"
+            className={`flex flex-col ${index > 0 ? 'md:pl-5' : ''}`}
           >
-            <div className="flex items-center gap-2.5 text-xs font-semibold text-blue-700 dark:text-blue-400 font-mono">
-              <span className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-blue-600 text-white font-bold">
-                {index + 1}
-              </span>
-              <span>Étape {index + 1} sur 3</span>
+            <div className="text-xs font-bold text-blue-600 dark:text-blue-400 font-mono">
+              0{index + 1}
             </div>
-            <h3 className="mt-3 text-base font-bold text-slate-950 dark:text-white">
+            <h3 className="mt-1.5 text-sm font-bold text-slate-950 dark:text-white">
               {step.title}
             </h3>
-            <p className="mt-2 text-sm leading-relaxed text-slate-600 dark:text-slate-300 flex-1">
+            <p className="mt-1.5 text-xs leading-relaxed text-slate-600 dark:text-slate-300 flex-1">
               {step.detail}
             </p>
             {step.tip && (
-              <p className="mt-3 pt-3 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400 flex items-start gap-2">
+              <p className="mt-2.5 text-xs text-slate-500 dark:text-slate-400 flex items-start gap-1.5">
                 <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
                 <span>{step.tip}</span>
               </p>
