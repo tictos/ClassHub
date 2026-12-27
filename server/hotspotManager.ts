@@ -75,14 +75,19 @@ export function classifyHotspotCapability(
 }
 
 /**
- * Detects whether macOS Internet Sharing (`bridge100`, 192.168.2.x) is already active
+ * Detects whether macOS Internet Sharing (`bridge100`/`bridge101`, 192.168.2.x) is already active
  * (e.g. when sharing an active USB-tethered phone or Ethernet link to Wi-Fi).
  */
 export function detectActiveMacHotspot(diagnostic: NetworkDiagnosticSummary): string | null {
   if (diagnostic.platform !== 'darwin') return null;
-  const bridge = diagnostic.interfaces.find(
-    (iface) => iface.name.toLowerCase() === 'bridge100' || iface.address.startsWith('192.168.2.')
-  );
+  const bridge = diagnostic.interfaces.find((iface) => {
+    const lower = iface.name.toLowerCase();
+    return (
+      lower === 'bridge100' ||
+      lower === 'bridge101' ||
+      iface.address.startsWith('192.168.2.')
+    );
+  });
   return bridge ? bridge.address : null;
 }
 
@@ -215,9 +220,9 @@ export async function inspectHostFirewall(port: number): Promise<HostFirewallIns
           hasBlockRule: false,
           publicProfile: false,
           detail:
-            'Le Coupe-feu macOS est activé et peut bloquer les connexions entrantes des autres appareils sur le port ' +
+            'Le Coupe-feu macOS est activé et peut bloquer les connexions entrantes sur le port ' +
             safePort +
-            '. Autorisez ClassMesh / Node dans Réglages Système → Réseau → Coupe-feu (Options…).',
+            '. Autorisez ClassMesh dans Réglages Système → Réseau → Coupe-feu (Options…) et activez Confidentialité et sécurité → Réseau local → ClassMesh P2P.',
         };
       }
     } catch {
@@ -552,6 +557,57 @@ export class HotspotManager {
       };
     }
     return { ...result, hotspot: this.currentState };
+  }
+
+  /**
+   * Configures the Hub/Relay to share directly on the existing Wi-Fi / LAN without creating
+   * a separate ephemeral hotspot, so classmates already on the network never need to switch Wi-Fi.
+   */
+  async useExistingLanForRelay(diagnostic: NetworkDiagnosticSummary): Promise<HotspotShareState> {
+    await this.stopAppHotspot();
+    const platform = process.platform;
+    const now = new Date().toISOString();
+    const bandHint = diagnostic.p2pReinforced
+      ? 'Mode P2P renforcé (2,4 GHz / mixte)'
+      : 'Bande rapide détectée (5 GHz / LAN)';
+
+    const firewallInspection =
+      platform === 'win32'
+        ? await configureWindowsFirewallRule(diagnostic.port, false).then((r) => ({
+            ready: r.ok,
+            detail: r.inspection?.detail ?? null,
+            publicProfile: r.inspection?.publicProfile ?? false,
+          }))
+        : platform === 'darwin'
+          ? await inspectHostFirewall(diagnostic.port).then((r) => ({
+              ready: r.ready,
+              detail: r.detail,
+              publicProfile: r.publicProfile,
+            }))
+          : { ready: true, detail: null, publicProfile: false };
+
+    const state: HotspotShareState = {
+      status: diagnostic.hasReachableLan ? 'lan_ready' : 'manual_os_required',
+      mode: diagnostic.hasReachableLan ? 'lan_existing' : 'manual_required',
+      ssid: null,
+      password: null,
+      bandHint,
+      message: diagnostic.hasReachableLan
+        ? `Relais actif directement sur le Wi-Fi actuel (${diagnostic.hubUrl}) : vos camarades déjà connectés n’ont pas à changer de réseau.`
+        : `Serveur prêt sur localhost:${diagnostic.port}, mais aucune connexion Wi-Fi commune n’est détectée. Connectez-vous au Wi-Fi ou activez un hotspot.`,
+      canAutoToggle: platform === 'win32' || platform === 'linux',
+      canOpenOsSettings: platform === 'win32' || platform === 'linux' || platform === 'darwin',
+      startedByApp: false,
+      ephemeral: false,
+      firewallReady: firewallInspection.ready,
+      firewallIssueDetail: firewallInspection.detail,
+      publicProfileDetected: firewallInspection.publicProfile,
+      wifiQrDataUrl: null,
+      platform,
+      updatedAt: now,
+    };
+    this.currentState = state;
+    return state;
   }
 
   /**

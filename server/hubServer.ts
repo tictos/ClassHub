@@ -11,11 +11,7 @@ import type {
   UserRole,
 } from '../src/types/mesh.ts';
 import { AuthStore, type AuthSessionRecord } from './authStore.ts';
-import {
-  FileStore,
-  MAX_SINGLE_FILE_BYTES,
-  formatContentDisposition,
-} from './fileStore.ts';
+import { FileStore, formatContentDisposition } from './fileStore.ts';
 import { HotspotManager, inspectHostFirewall } from './hotspotManager.ts';
 import {
   applyActiveHotspotDiagnostic,
@@ -126,16 +122,7 @@ export function createHubServer(port: number): HubInstance {
   const uploadResource = multer({
     dest: incomingDir,
     limits: {
-      fileSize: MAX_SINGLE_FILE_BYTES, // Up to 50 Go per file (bounded by real disk space)
-      files: 1,
-    },
-  });
-
-  const uploadHomework = multer({
-    dest: incomingDir,
-    limits: {
-      fileSize: 100 * 1024 * 1024, // 100 Mo max per student homework
-      files: 1,
+      files: 1, // Aucune limite artificielle de taille (1 To+ possible selon le disque libre)
     },
   });
 
@@ -194,11 +181,6 @@ export function createHubServer(port: number): HubInstance {
   function broadcastCatalog(): void {
     io.to('classroom').emit('catalog:updated', fileStore.listFiles());
     broadcastHubLock();
-  }
-
-  function broadcastDropbox(): void {
-    io.to('classroom').emit('dropbox:updated', fileStore.getDropboxState());
-    io.to('teachers').emit('submissions:updated', fileStore.listSubmissions());
   }
 
   function getActivePort(): number {
@@ -310,7 +292,6 @@ export function createHubServer(port: number): HubInstance {
       hubLock: getHubLockPayload(),
       filesCount: fileStore.listFiles().length,
       peersCount: telemetry.totalPeers,
-      dropboxOpen: fileStore.getDropboxState().isOpen,
     });
   });
 
@@ -324,16 +305,19 @@ export function createHubServer(port: number): HubInstance {
       const originHint = typeof req.body?.originHint === 'string' ? req.body.originHint : undefined;
       const openAccess = typeof req.body?.openAccess === 'boolean' ? req.body.openAccess : true;
       const isRelay = Boolean(req.body?.isRelay);
+      const skipHotspot = Boolean(req.body?.skipHotspot);
       const relayWave =
         typeof req.body?.relayWave === 'number' ? req.body.relayWave : isRelay ? 2 : undefined;
       const relayOriginHub =
         typeof req.body?.relayOriginHub === 'string' ? req.body.relayOriginHub : undefined;
 
+      const deviceId = typeof req.body?.deviceId === 'string' ? req.body.deviceId : undefined;
       const claim = authStore.claimHostSession(
         displayName,
         safeOs,
         openAccess,
-        isRelay ? { isRelay: true, relayWave, relayOriginHub } : undefined
+        isRelay ? { isRelay: true, relayWave, relayOriginHub } : undefined,
+        deviceId
       );
       if (!claim.ok) {
         res.status(409).json({
@@ -350,10 +334,11 @@ export function createHubServer(port: number): HubInstance {
 
       const session = claim.session;
       const pins = authStore.getPins();
-      // Start standalone offline Hotspot FIRST so any newly created AP IP (192.168.137.1 / 10.42.0.1 / 192.168.2.1)
-      // is immediately detected and encoded into diagnostic.hubUrl and the QR Code!
+      // Start standalone offline Hotspot unless caller explicitly chose Same-Wi-Fi relay mode (`skipHotspot: true`).
       const initialDiag = inspectHostNetwork(getActivePort());
-      const hotspot = await hotspotManager.autoShareOnHostStart(initialDiag);
+      const hotspot = skipHotspot
+        ? await hotspotManager.useExistingLanForRelay(initialDiag)
+        : await hotspotManager.autoShareOnHostStart(initialDiag);
       const diagnostic = getLiveDiagnostic();
       const qrBundle = await buildHostQrDataUrl(originHint);
       const hubLock = getHubLockPayload();
@@ -378,7 +363,6 @@ export function createHubServer(port: number): HubInstance {
         hotspot,
         hubLock,
         files: fileStore.listFiles(),
-        dropbox: fileStore.getDropboxState(),
         telemetry: swarm.getTelemetry(
           fileStore.getDiskUsedBytes(),
           fileStore.getEffectiveStorageLimitBytes()
@@ -560,7 +544,8 @@ export function createHubServer(port: number): HubInstance {
     const osRaw = typeof req.body?.os === 'string' ? (req.body.os as TargetOS) : 'all';
     const safeOs: TargetOS = VALID_OS.has(osRaw) ? osRaw : 'all';
 
-    const authResult = authStore.authenticateOpenAccess(displayName, safeOs);
+    const deviceId = typeof req.body?.deviceId === 'string' ? req.body.deviceId : undefined;
+    const authResult = authStore.authenticateOpenAccess(displayName, safeOs, deviceId);
     if (!authResult.ok) {
       if (authResult.reason === 'no_host') {
         res.status(409).json({
@@ -585,7 +570,6 @@ export function createHubServer(port: number): HubInstance {
       },
       diagnostic: getLiveDiagnostic(),
       files: fileStore.listFiles(),
-      dropbox: fileStore.getDropboxState(),
       telemetry: swarm.getTelemetry(
         fileStore.getDiskUsedBytes(),
         fileStore.getEffectiveStorageLimitBytes()
@@ -605,7 +589,8 @@ export function createHubServer(port: number): HubInstance {
       return;
     }
 
-    const authResult = authStore.authenticateWithPin(pin, displayName, safeOs);
+    const deviceId = typeof req.body?.deviceId === 'string' ? req.body.deviceId : undefined;
+    const authResult = authStore.authenticateWithPin(pin, displayName, safeOs, deviceId);
     if (!authResult.ok) {
       if (authResult.reason === 'no_host') {
         res.status(409).json({
@@ -628,8 +613,6 @@ export function createHubServer(port: number): HubInstance {
       },
       diagnostic: getLiveDiagnostic(),
       files: fileStore.listFiles(),
-      dropbox: fileStore.getDropboxState(),
-      submissions: session.role === 'teacher' ? fileStore.listSubmissions() : undefined,
       telemetry: swarm.getTelemetry(
         fileStore.getDiskUsedBytes(),
         fileStore.getEffectiveStorageLimitBytes()
@@ -679,8 +662,6 @@ export function createHubServer(port: number): HubInstance {
       },
       diagnostic: getLiveDiagnostic(),
       files: fileStore.listFiles(),
-      dropbox: fileStore.getDropboxState(),
-      submissions: fileStore.listSubmissions(),
       telemetry: swarm.getTelemetry(
         fileStore.getDiskUsedBytes(),
         fileStore.getEffectiveStorageLimitBytes()
@@ -710,13 +691,11 @@ export function createHubServer(port: number): HubInstance {
     fileStore.purgeSession();
     swarm.resetSessionStats();
     broadcastCatalog();
-    broadcastDropbox();
     broadcastTelemetry();
     io.to('classroom').emit('session:purged', { purgedAt: new Date().toISOString() });
     res.json({
       ok: true,
       files: [],
-      dropbox: fileStore.getDropboxState(),
       telemetry: swarm.getTelemetry(
         fileStore.getDiskUsedBytes(),
         fileStore.getEffectiveStorageLimitBytes()
@@ -726,6 +705,9 @@ export function createHubServer(port: number): HubInstance {
 
   // --- Files Catalog ---
   app.get('/api/files', requireRoles('host', 'teacher', 'student'), (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
     res.json({ files: fileStore.listFiles() });
   });
 
@@ -1021,75 +1003,6 @@ export function createHubServer(port: number): HubInstance {
     res.json({ ok: true, downloadsCount: record.meta.downloadsCount });
   });
 
-  // --- Homework Dropzone (Boîte de dépôt des devoirs) ---
-  app.get('/api/dropbox', requireRoles('host', 'teacher', 'student'), (req, res) => {
-    const isPrivileged = req.meshSession?.role === 'teacher' || req.meshSession?.role === 'host';
-    res.json({
-      dropbox: fileStore.getDropboxState(),
-      submissions: isPrivileged ? fileStore.listSubmissions() : undefined,
-    });
-  });
-
-  app.post('/api/dropbox/config', requireRoles('host', 'teacher'), (req, res) => {
-    const updated = fileStore.updateDropbox({
-      isOpen: typeof req.body?.isOpen === 'boolean' ? req.body.isOpen : undefined,
-      title: typeof req.body?.title === 'string' ? req.body.title : undefined,
-      instructions: typeof req.body?.instructions === 'string' ? req.body.instructions : undefined,
-    });
-    broadcastDropbox();
-    res.json({ dropbox: updated });
-  });
-
-  app.post(
-    '/api/dropbox/submit',
-    requireRoles('student', 'teacher', 'host'),
-    uploadHomework.single('file'),
-    (req, res) => {
-      const uploaded = req.file;
-      if (!fileStore.getDropboxState().isOpen) {
-        if (uploaded && fs.existsSync(uploaded.path)) fs.unlinkSync(uploaded.path);
-        res.status(403).json({ error: 'La boîte de dépôt des devoirs est actuellement fermée.' });
-        return;
-      }
-      if (!uploaded) {
-        res.status(400).json({ error: 'Veuillez joindre un fichier de devoir.' });
-        return;
-      }
-
-      try {
-        const note = typeof req.body?.note === 'string' ? req.body.note : '';
-        const submission = fileStore.registerHomeworkSubmission({
-          tempFilePath: uploaded.path,
-          originalName: uploaded.originalname,
-          size: uploaded.size,
-          studentName: req.meshSession?.displayName ?? 'Étudiant',
-          note,
-        });
-        broadcastDropbox();
-        broadcastTelemetry();
-        res.status(201).json({ submission, dropbox: fileStore.getDropboxState() });
-      } catch {
-        if (fs.existsSync(uploaded.path)) fs.unlinkSync(uploaded.path);
-        res.status(500).json({ error: 'Erreur lors du dépôt du devoir.' });
-      }
-    }
-  );
-
-  app.get('/api/dropbox/submissions/:id/download', requireRoles('host', 'teacher'), (req, res) => {
-    const sub = fileStore.getSubmissionRecord(String(req.params.id || ''));
-    if (!sub) {
-      res.status(404).json({ error: 'Devoir introuvable.' });
-      return;
-    }
-    res.setHeader(
-      'Content-Disposition',
-      formatContentDisposition(`${sub.meta.studentName}_${sub.meta.fileName}`)
-    );
-    res.setHeader('Content-Type', 'application/octet-stream');
-    res.setHeader('Content-Length', String(sub.meta.size));
-    fs.createReadStream(sub.diskPath).pipe(res);
-  });
-
   // --- Socket.io Local WebRTC Signaling & Swarm Coordination ---
   const socketByPeerId = new Map<string, string>();
   const peerIdBySocketId = new Map<string, string>();
@@ -1123,9 +1036,19 @@ export function createHubServer(port: number): HubInstance {
     const session = socket.data.session as AuthSessionRecord;
     const webrtcCapable = socket.handshake.auth?.webrtcCapable !== false;
 
+    explicitLeavePeerIds.delete(session.peerId);
+
     const previousSocketId = socketByPeerId.get(session.peerId);
     if (previousSocketId && previousSocketId !== socket.id) {
       peerIdBySocketId.delete(previousSocketId);
+      const staleSocket = io.sockets.sockets.get(previousSocketId);
+      if (staleSocket) {
+        try {
+          staleSocket.disconnect(true);
+        } catch {
+          // Ignore disconnect errors on stale half-open socket
+        }
+      }
     }
 
     socketByPeerId.set(session.peerId, socket.id);
@@ -1138,12 +1061,23 @@ export function createHubServer(port: number): HubInstance {
     }
 
     socket.join('classroom');
-    if (session.role === 'teacher' || session.role === 'host') {
-      socket.join('teachers');
+
+    // Clean up any stale sleeping duplicate left behind when this same device dropped & rejoined with a new peerId
+    const replacedPeerIds = swarm.reconcileSleepingDuplicates({
+      peerId: session.peerId,
+      deviceId: session.deviceId,
+      displayName: session.displayName,
+      role: session.role,
+      os: session.os,
+    });
+    for (const stalePeerId of replacedPeerIds) {
+      socketByPeerId.delete(stalePeerId);
+      io.to('classroom').emit('swarm:peer-left', { peerId: stalePeerId });
     }
 
     swarm.registerPeer({
       peerId: session.peerId,
+      deviceId: session.deviceId,
       displayName: session.displayName,
       role: session.role,
       os: session.os,
@@ -1152,11 +1086,14 @@ export function createHubServer(port: number): HubInstance {
 
     // Send initial authoritative state on connect
     socket.emit('catalog:updated', fileStore.listFiles());
-    socket.emit('dropbox:updated', fileStore.getDropboxState());
-    if (session.role === 'teacher' || session.role === 'host') {
-      socket.emit('submissions:updated', fileStore.listSubmissions());
-    }
     broadcastTelemetry();
+
+    // Explicit state resync on client reconnect
+    socket.on('swarm:sync', () => {
+      swarm.wakePeer(session.peerId);
+      socket.emit('catalog:updated', fileStore.listFiles());
+      broadcastTelemetry();
+    });
 
     // Request disjoint chunk assignment plan + peer swarm map
     socket.on('swarm:request-assignment', (payload: { fileId?: string }, ack) => {
@@ -1247,6 +1184,7 @@ export function createHubServer(port: number): HubInstance {
       if (swarm.wakePeer(session.peerId)) {
         broadcastTelemetry();
       }
+      socket.emit('catalog:updated', fileStore.listFiles());
     });
 
     // Voluntary departure (user clicked "Quitter") -> remove immediately from topology
@@ -1264,11 +1202,12 @@ export function createHubServer(port: number): HubInstance {
         const activeHost = authStore.getActiveHost();
         const isHost = Boolean(activeHost && activeHost.peerId === peerId);
 
-        if (isExplicitLeave || isHost) {
+        if (isExplicitLeave) {
           swarm.removePeer(peerId);
           io.to('classroom').emit('swarm:peer-left', { peerId });
         } else {
-          // Passive disconnect (e.g. phone screen turned off): keep peer visible in "sleeping" state for 3 min
+          // Passive disconnect (brief Wi-Fi blip / phone screen locked): keep peer visible in "sleeping" state
+          // so quick reconnects wake seamlessly without erasing stats or causing topology flicker
           swarm.markPeerSleeping(peerId);
           io.to('classroom').emit('swarm:peer-sleeping', { peerId });
         }

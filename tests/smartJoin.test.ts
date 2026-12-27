@@ -9,7 +9,17 @@ import {
   getInitialNativeHubOriginInput,
   normalizeHubOriginInput,
 } from '../src/utils/hubOrigin.ts';
-import { collectSecondaryRelayUrls } from '../src/utils/localOnlyHotspot.ts';
+import {
+  DEFAULT_ANDROID_RELAY_PORT,
+  collectSecondaryRelayUrls,
+  formatAndroidRelayUrlOrPending,
+  hasAndroidRelayStatusChanged,
+  shouldPollAndroidRelayIp,
+} from '../src/utils/localOnlyHotspot.ts';
+import {
+  buildRelayHubName,
+  requiresHotspotCreationForRelay,
+} from '../src/utils/cascadeRelay.ts';
 
 test('buildSmartJoinUrl embeds Wi-Fi SSID & pass in smartUrl while keeping displayUrl clean', () => {
   const result = buildSmartJoinUrl({
@@ -88,32 +98,92 @@ test('parseSmartJoinPayload rejects invalid random text and truncated 3-octet IP
   assert.equal(parseSmartJoinPayload('10.20.191:3000'), null);
 });
 
-test('buildAndroidRelaySmartUrl appends ephemeral Wi-Fi credentials to relay URL', () => {
-  const url = buildAndroidRelaySmartUrl(
-    'http://192.168.43.1:8088',
+test('Android relay defaults to port 33455, supports per-device dynamic IPs, and never fakes 192.168.43.1 while pending', () => {
+  assert.equal(DEFAULT_ANDROID_RELAY_PORT, 33455);
+
+  const pendingStatus = {
+    running: true,
+    ip: '',
+    ipPending: true,
+    port: DEFAULT_ANDROID_RELAY_PORT,
+    url: '',
+    filesCount: 0,
+    files: [],
+  };
+  assert.equal(shouldPollAndroidRelayIp(pendingStatus), true);
+  assert.equal(
+    formatAndroidRelayUrlOrPending(pendingStatus),
+    'Détection de l’adresse locale… (port 33455)'
+  );
+
+  // Two phones get different dynamic IPs while keeping fixed port 33455
+  const phoneA = {
+    running: true,
+    ip: '192.168.174.12',
+    ipPending: false,
+    port: DEFAULT_ANDROID_RELAY_PORT,
+    url: 'http://192.168.174.12:33455',
+    filesCount: 0,
+    files: [],
+  };
+  const phoneB = {
+    running: true,
+    ip: '10.92.41.5',
+    ipPending: false,
+    port: DEFAULT_ANDROID_RELAY_PORT,
+    url: 'http://10.92.41.5:33455',
+    filesCount: 0,
+    files: [],
+  };
+
+  assert.equal(shouldPollAndroidRelayIp(phoneA), false);
+  assert.equal(hasAndroidRelayStatusChanged(pendingStatus, phoneA), true);
+  assert.equal(hasAndroidRelayStatusChanged(phoneA, phoneB), true);
+  assert.equal(hasAndroidRelayStatusChanged(phoneA, { ...phoneA }), false);
+
+  const smartUrl = buildAndroidRelaySmartUrl(
+    phoneA.url,
     'AndroidShare_912',
     'xy78ab90'
   );
-  assert.equal(url, 'http://192.168.43.1:8088/?ssid=AndroidShare_912&pass=xy78ab90');
+  assert.equal(smartUrl, 'http://192.168.174.12:33455/?ssid=AndroidShare_912&pass=xy78ab90');
 });
 
-test('getInitialNativeHubOriginInput never defaults to fake 192.168.1.1:3000 and preserves explicit relay port 8088', () => {
+test('getInitialNativeHubOriginInput never defaults to fake 192.168.1.1:3000 and preserves explicit relay port 33455', () => {
   assert.equal(getInitialNativeHubOriginInput(''), '');
   assert.equal(getInitialNativeHubOriginInput('   '), '');
-  assert.equal(getInitialNativeHubOriginInput('192.168.43.1:8088'), 'http://192.168.43.1:8088');
+  assert.equal(getInitialNativeHubOriginInput('192.168.174.12:33455'), 'http://192.168.174.12:33455');
   assert.equal(normalizeHubOriginInput('192.168.137.1'), 'http://192.168.137.1:3000');
 });
 
+
 test('collectSecondaryRelayUrls excludes primary URL and deduplicates alternative IPs', () => {
   assert.deepEqual(
-    collectSecondaryRelayUrls('http://192.168.43.1:8088/', [
-      'http://192.168.43.1:8088',
-      'http://192.168.1.24:8088',
-      'http://192.168.1.24:8088/',
-      'http://192.168.49.1:8088',
+    collectSecondaryRelayUrls('http://192.168.174.12:33455/', [
+      'http://192.168.174.12:33455',
+      'http://192.168.1.24:33455',
+      'http://192.168.1.24:33455/',
+      'http://192.168.49.1:33455',
     ]),
-    ['http://192.168.1.24:8088', 'http://192.168.49.1:8088']
+    ['http://192.168.1.24:33455', 'http://192.168.49.1:33455']
   );
-  assert.deepEqual(collectSecondaryRelayUrls('http://192.168.43.1:8088', undefined), []);
+  assert.deepEqual(collectSecondaryRelayUrls('http://192.168.174.12:33455', undefined), []);
 });
+
+test('Same-Wi-Fi relay mode skips hotspot creation and avoids embedding forced Wi-Fi credentials in QR URLs', () => {
+  assert.equal(requiresHotspotCreationForRelay('same_wifi'), false);
+  assert.equal(requiresHotspotCreationForRelay('ephemeral_wifi'), true);
+  assert.equal(buildRelayHubName('Nadia', 2), 'Relais Vague 2 — Nadia');
+
+  // Same-Wi-Fi relay: QR encodes plain http://<ip>:33455 without ssid/pass parameters
+  assert.equal(
+    buildAndroidRelaySmartUrl('http://192.168.1.42:33455/'),
+    'http://192.168.1.42:33455'
+  );
+  assert.equal(
+    buildAndroidRelaySmartUrl('http://192.168.1.42:33455', null, null),
+    'http://192.168.1.42:33455'
+  );
+});
+
 

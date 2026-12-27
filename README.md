@@ -2,30 +2,139 @@
 
 > **Partage de fichiers hors-ligne haute vitesse pour salles de classe** grâce à une architecture hybride **Serveur Local HTTP + Essaim WebRTC Mesh P2P**.
 
-ClassMesh P2P permet à un enseignant et à ses élèves (20 à 30+ appareils) de diffuser des cours, dossiers, logiciels et devoirs sur un simple réseau local Wi-Fi (ou via Wi-Fi éphémère Android / Point d’accès Windows), **sans connexion Internet, sans compte utilisateur et sans exposer le reste du disque dur**.
+ClassMesh P2P permet à un enseignant et à ses élèves (20 à 30+ appareils) de diffuser des cours, dossiers et logiciels sur un simple réseau local Wi-Fi (routeur existant, point d’accès Windows / Linux / macOS ou Wi-Fi éphémère Android), **sans connexion Internet, sans compte utilisateur, sans limite artificielle de taille et sans exposer le reste du disque dur**.
 
 ---
 
-## Fonctionnalités principales
+## Sommaire
 
-### Architecture à 3 rôles (avec élévation en session)
-- **Hôte (PC / Serveur local)** : Démarre le Hub sur le réseau local, gère le Point d’accès / Wi-Fi, affiche les QR Codes (Wi-Fi + accès Hub, avec **mode Vidéoprojecteur** espacé et zoomable par QR) et contrôle l’accès (Accès libre ou Code PIN à 6 chiffres).
-- **Professeur** : Publie des fichiers, logiciels multi-OS (détection automatique Windows / macOS / Linux / Android / iOS) ou dossiers complets (archivés à la volée), et collecte les devoirs dans une boîte de dépôt dédiée.
-  - *Pratique* : Si le Hub est déjà hébergé sur un poste tiers (ex. PC de salle), le professeur peut rejoindre la classe par défaut en tant qu’étudiant depuis son propre appareil puis saisir le **Code PIN Professeur** (visible uniquement sur le poste Hôte) pour publier ses ressources à distance.
-- **Étudiants** : Rejoignent en 1 scan QR ou par Code PIN, téléchargent les fichiers recommandés pour leur OS, et s’entraident automatiquement via l’essaim WebRTC P2P.
+- [Captures d’écran](#captures-décran)
+- [Présentation de l’application](#présentation-de-lapplication)
+- [Comment fonctionne l’application ?](#comment-fonctionne-lapplication--pas-à-pas)
+- [Synchronisation mobile & Relais en cascade](#synchronisation-mobile--relais-en-cascade)
+- [Distribution multi-plateforme](#distribution-multi-plateforme)
+- [Structure du projet](#structure-du-projet)
+- [Prérequis & Démarrage rapide](#prérequis--démarrage-rapide)
+- [Compilation des paquets Desktop & Mobile](#compilation-des-paquets-desktop--mobile)
+- [Variables d’environnement](#variables-denvironnement-env)
+- [Confidentialité & Sécurité](#confidentialité--sécurité)
+- [Licence](#licence)
 
-### Transfert hybride fiable & vérification d’intégrité
-- **Essaim WebRTC Mesh P2P + HTTP Range fallback** : Découpage adaptatif en chunks (256 Ko / 1 Mo) avec reprise sur panne, détection des pairs en veille et bascule HTTP transparente en fin de transfert (anti-blocage à 97 %).
-- **Vérification SHA-256** : Contrôle cryptographique côté client après assemblage.
-- **Topologie animée (Desktop)** : Visualisation en temps réel de l’essaim P2P sur ordinateur (masquée sur Android pour économiser la batterie et la bande passante).
+---
 
-### Multi-plateforme & Modes hors-ligne natifs
-- **Web / PWA** : Interface installable hors-ligne (`public/manifest.webmanifest`, `public/sw.js`).
-- **Desktop Windows (Electron + NSIS)** : Installateurs autonomes `x64` (AMD/Intel) et `ARM64` embarquant le serveur Node/Express + gestion du pare-feu Windows et création du raccourci Bureau.
-- **Android (Capacitor + Plugins Java natifs)** :
-  - Création de **Wi-Fi éphémère** (`LocalOnlyHotspot`) directement depuis le téléphone.
-  - **Serveur relais HTTP local intégré** (`LocalRelayServer`, port `8088`) avec détection de l’IP SoftAP réelle et sélection de fichiers natifs pour partager même sans PC Hôte.
-  - Téléchargement natif via `DownloadManager` Android et gestion HTTP LAN en clair (`cleartext`).
+## Captures d’écran
+
+> **Comment ajouter vos captures sur GitHub :** déposez simplement vos images dans le dossier [`docs/screenshots/`](docs/screenshots/) en respectant les noms de fichiers indiqués ci-dessous. Elles s’afficheront automatiquement dans cette page.
+
+### 1. Version Desktop (Windows, macOS M1–M5 & Linux)
+
+| Écran d’accueil | Tableau de bord Hôte |
+| :---: | :---: |
+| ![Écran d'accueil ClassMesh](docs/screenshots/desktop-landing.png) | ![Tableau de bord Hôte](docs/screenshots/desktop-hub.png) |
+| *Démarrage du Hub local, accès libre ou connexion par PIN / QR* | *Gestion des fichiers partagés, compteurs en direct et accès rapide* |
+
+| Mode Vidéoprojecteur (Double QR) | Topologie orbitale de l’essaim P2P |
+| :---: | :---: |
+| ![Mode Vidéoprojecteur avec double QR Code](docs/screenshots/projector-mode.png) | ![Topologie orbitale animée de l'essaim P2P](docs/screenshots/topology-swarm.png) |
+| *Affichage plein écran grand format avec QR Wi-Fi et QR Hub espacés* | *Flux en temps réel Hôte (bleu) et P2P (émeraude) sans doublons fantômes* |
+
+| Assistant Hotspot & QR Wi-Fi | Centre de téléchargements multi-plateforme |
+| :---: | :---: |
+| ![Assistant Hotspot Windows, Linux et macOS M1-M5](docs/screenshots/hotspot-assistant.png) | ![Modale de téléchargement des versions](docs/screenshots/downloads-modal.png) |
+| *Intégration optionnelle du Wi-Fi au QR et guides Windows / Linux / macOS* | *Installateurs Windows x64/ARM64, macOS M1–M5 et projet Android Studio* |
+
+### 2. Application Mobile Android & Vue Étudiant
+
+| Espace Étudiant (Liste des ressources) | Relais en cascade & Wi-Fi éphémère Android |
+| :---: | :---: |
+| ![Espace Étudiant sur mobile](docs/screenshots/android-student.png) | ![Relais Android même Wi-Fi ou Wi-Fi éphémère](docs/screenshots/android-relay.png) |
+| *Réception temps réel, bouton Actualiser et téléchargement direct* | *Partage relais sur le même Wi-Fi (recommandé) ou hotspot éphémère* |
+
+| Scanner QR intelligent | Bascule Professeur (PIN) |
+| :---: | :---: |
+| ![Scanner QR intelligent Android](docs/screenshots/android-qr-scanner.png) | ![Passage en mode Professeur depuis un autre appareil](docs/screenshots/student-teacher-upgrade.png) |
+| *Connexion rapide au réseau Wi-Fi et au Hub en un scan* | *Publication de cours depuis un smartphone ou un second PC* |
+
+### 3. Thèmes & Adaptabilité (Optionnel)
+
+| Mode Sombre (Défaut) | Mode Clair |
+| :---: | :---: |
+| ![Interface en mode sombre](docs/screenshots/theme-dark.png) | ![Interface en mode clair](docs/screenshots/theme-light.png) |
+| *Confort visuel en salle sombre et sur vidéoprojecteur* | *Lisibilité élevée en salle lumineuse* |
+
+---
+
+## Présentation de l’application
+
+Dans de nombreuses salles de classe ou ateliers, la connexion Internet est lente, instable ou inexistante. Partager un cours volumineux, un dossier de TP ou un logiciel de plusieurs Go à 30 élèves via clé USB ou cloud devient vite un goulot d’étranglement.
+
+**ClassMesh P2P** résout ce problème en transformant un simple ordinateur (Windows, macOS Apple Silicon ou Linux) — ou un smartphone Android — en **Hub local autonome**. L’application combine un serveur HTTP local haute fiabilité et un **essaim WebRTC Mesh P2P** : plus il y a d’élèves connectés, plus les appareils s’entraident pour redistribuer les fichiers entre eux sur le réseau local.
+
+---
+
+## Comment fonctionne l’application ? (Pas à pas)
+
+### 1. L’Hôte démarre le Hub local
+- **Sur PC / Mac** : Depuis l’écran d’accueil, l’hôte saisit le nom de la salle et clique sur **« Héberger le Hub »**. ClassMesh détecte automatiquement l’adresse IP locale réelle de la carte Wi-Fi ou Ethernet (en écartant les interfaces virtuelles VPN/Docker/APIPA).
+- **Assistant Hotspot & Routeur existant** :
+  - **Windows / Linux** : Aide guidée pour créer un point d’accès temporaire et configurer le pare-feu local.
+  - **macOS Apple Silicon (M1–M5)** : Guide dédié privilégiant la connexion à un **routeur Wi-Fi / box existant** (méthode la plus fiable sur M1–M5), avec prise en charge de la détection d’interface `bridge101` lorsque le Partage Internet macOS est activé.
+  - **QR Wi-Fi optionnel en ligne** : Vous pouvez intégrer le nom et la clé d’un réseau Wi-Fi existant directement au QR Code afin que les téléphones s’y connectent automatiquement (`QR Wi-Fi : <nom_du_réseau>`).
+- **Mode Relais Android** : Un téléphone Android équipé de l’application native démarre un serveur relais HTTP local sur le **port fixe `33455`** en résolvant **l’adresse IP réelle propre à cet appareil** (jamais d’IP codée en dur), soit sur le **même Wi-Fi** (sans obliger les autres à changer de réseau), soit via un **Wi-Fi éphémère (`LocalOnlyHotspot`)**.
+
+### 2. Connexion de la classe : QR Codes & Mode Vidéoprojecteur
+- **Double QR Code intelligent** :
+  1. Le **QR Code Wi-Fi** (optionnel) pour rejoindre le réseau local automatiquement.
+  2. Le **Smart QR Code du Hub** qui ouvre directement l’adresse locale de la session (et pré-remplit le PIN si activé).
+- **Mode Vidéoprojecteur** : Affichage plein écran contrasté pour le tableau avec QR Codes espacés et isolables individuellement par clic.
+- **Accès libre ou protégé** : Bascule instantanée entre **« Accès libre sans PIN »** et **« Exiger PIN »** (Code PIN Étudiants à 6 chiffres + Code PIN Professeur réservé à l’Hôte).
+
+### 3. Rejoindre la salle (Étudiants & second Professeur)
+- Les participants scannent le QR Code ou saisissent le PIN et leur prénom.
+- Tout nouvel appareil arrive en vue **Étudiant** par défaut. Pour publier des fichiers depuis un second appareil (smartphone ou PC portable), il suffit d’ouvrir **« Passer en mode Professeur »** et de saisir le **Code PIN Professeur** affiché sur le poste Hôte.
+
+### 4. Partage de fichiers & dossiers sans limite de taille
+- **Aucune limite artificielle de taille** : Transferts de plusieurs Go (et jusqu’à **1 To+** selon l’espace disque libre) via upload fractionné et streaming HTTP `Range`.
+- **Dossiers complets** : Empaquetage automatique en `.zip` / **ZIP64 au-delà de 4 Go** côté client avant diffusion.
+- **Logiciels & installateurs** : Étiquetage automatique par système cible (`.exe`, `.msi`, `.dmg`, `.apk`, `.deb`, etc.).
+- **Stockage éphémère isolé** : Seuls les fichiers explicitement ajoutés sont accessibles ; tout est automatiquement purgé à la fermeture du Hub.
+
+### 5. Essaim WebRTC P2P, SHA-256 & Topologie réaliste
+- **Recommandation par OS** : Détection automatique de l’appareil (`Windows x64/ARM64`, `macOS`, `Linux`, `Android`, `iOS`) avec lien **« Voir tout »** dès que d’autres ressources visent un autre système.
+- **Essaim hybride P2P + HTTP Range** :
+  - Découpage en blocs (256 Ko à 1 Mo), redistribution via **WebRTC DataChannel** et repli automatique sur **HTTP Range** si un pair ralentit ou se met en veille (fini les blocages à 97 %).
+  - Vérification cryptographique **SHA-256** avant enregistrement final.
+- **Topologie orbitale radiale en direct (Desktop)** :
+  - Compteurs séparés **Hôte (bleu)** et **P2P (émeraude)**.
+  - Flèches courbes émeraude illustrant les transferts entre pairs.
+  - Suivi réaliste des déconnexions/reconnexions rapides grâce à l’identifiant d’appareil persistant (`deviceId`) : un appareil qui revient ne crée plus de doublon fantôme en veille.
+
+---
+
+## Synchronisation mobile & Relais en cascade
+
+- **Mise à jour en direct garantie sur mobile** :
+  - Diffusion instantanée via Socket.IO (`catalog:updated`) dès qu’un enseignant publie ou supprime une ressource.
+  - En-têtes anti-cache stricts (`Cache-Control: no-store`) sur `/api/files`.
+  - **Repli HTTP automatique sans déconnexion** : si la WebSocket mobile se fige ou est bloquée, l’application interroge automatiquement `/api/files` toutes les **2,5 s** (6 s / 10 s en filet de sécurité lorsque la connexion est active) et se resynchronise au déverrouillage / retour au premier plan / reconnexion réseau.
+  - **Bouton « Actualiser »** en un geste dans l’espace Étudiant.
+  - **Relais Android auto-actualisé** : la page web servie par le relais Android met à jour la liste des fichiers automatiquement sans rechargement manuel.
+- **Téléchargement natif dans le dossier Téléchargements (Android)** :
+  - Les ressources téléchargées depuis l’application Android passent par le gestionnaire natif (`NativeDownloadPlugin` / `DownloadManager`) et s’enregistrent directement dans **Téléchargements** sans échec de stream.
+- **Relais en cascade flexible** :
+  - Mode **Même Wi-Fi (recommandé)** pour éviter aux nouveaux utilisateurs de devoir changer de réseau.
+  - Mode **Wi-Fi éphémère** si le réseau principal est saturé ou absent.
+
+---
+
+## Distribution multi-plateforme
+
+| Plateforme | Format | Remarques |
+| :--- | :--- | :--- |
+| **Web / PWA** | Navigateur moderne | Fonctionne hors-ligne sur Chrome, Edge, Safari, Firefox. |
+| **Windows x64 / ARM64** | `Setup.exe` (Electron + NSIS) | Serveur local embarqué, raccourci Bureau et assistant pare-feu. |
+| **macOS Apple Silicon (M1–M5)** | `.dmg` (build macOS) / `.tar.gz` (build Linux) | Autorisation Réseau local (`NSLocalNetworkUsageDescription`) incluse. |
+| **Android** | Google Play (accès anticipé) & Projet Android Studio `.zip` | Plugins Java natifs (`LocalOnlyHotspot`, `LocalRelayServer`, `NativeDownload`). |
 
 ---
 
@@ -36,23 +145,24 @@ ClassMesh P2P permet à un enseignant et à ses élèves (20 à 30+ appareils) d
 ├── server.ts                   # Point d'entrée Express + Vite (dev) / dist (prod)
 ├── server/                     # Cœur serveur local (Hub, Auth, Fichiers, Essaim, Hotspot, Releases)
 │   ├── authStore.ts            # Sessions, PIN Étudiants, PIN Professeur, élévation de rôle
-│   ├── electronEntry.ts        # Entrée serveur embarquée pour le package Desktop Electron
-│   ├── fileStore.ts            # Stockage éphémère, streaming HTTP Range & boîte de dépôt
-│   ├── hotspotManager.ts       # Assistant Point d'accès Windows / Linux
-│   ├── hubServer.ts            # Routes REST + signalisation Socket.io
-│   ├── networkDiagnostic.ts    # Détection IP LAN fiable & filtrage d'interfaces virtuelles
+│   ├── electronEntry.ts        # Entrée serveur embarquée pour Desktop Electron
+│   ├── fileStore.ts            # Stockage éphémère, upload chunké & streaming HTTP Range
+│   ├── hotspotManager.ts       # Assistant Point d'accès Windows / Linux / détection macOS bridge101
+│   ├── hubServer.ts            # Routes REST (no-store, CORS local/Capacitor) + Socket.io
+│   ├── networkDiagnostic.ts    # Détection IP LAN fiable & filtrage des interfaces virtuelles
 │   ├── releaseCatalog.ts       # Catalogue /api/releases & validation sécurisée des paquets
-│   └── swarmCoordinator.ts     # Orchestration des chunks & santé des pairs WebRTC
+│   └── swarmCoordinator.ts     # Orchestration P2P, santé des pairs & réconciliation sans doublons
 ├── src/                        # Application React + TypeScript + Tailwind CSS
-│   ├── components/             # Landing, Dashboards (Hôte/Prof/Étudiant), Scanner QR, Modal Téléchargements
-│   ├── config/                 # Configuration liens externes (appDistribution.ts)
-│   ├── plugins/                # Ponts Capacitor natifs (hotspot, serveur relais local)
-│   └── utils/                  # Moteur hybride WebRTC/HTTP, détection OS/arch, Smart Join URL
-├── electron/                   # Enveloppe Desktop Electron (main, preload, gestion téléchargements)
+│   ├── components/             # Landing, Dashboards, Topologie orbitale, HotspotAssistant, DownloadsModal
+│   ├── config/                 # Liens de distribution externes (appDistribution.ts)
+│   ├── plugins/                # Ponts Capacitor natifs (hotspot, serveur relais, téléchargement)
+│   └── utils/                  # Moteur hybride P2P/HTTP, catalogSync, détection OS/arch, Smart Join
+├── electron/                   # Enveloppe Desktop Electron (main, preload, téléchargements)
 ├── android/                    # Projet natif Android (Capacitor + plugins Java locaux)
 ├── ios/                        # Projet natif iOS (Capacitor)
-├── scripts/                    # Scripts de build Windows Setup, Android Studio ZIP & icônes
-└── tests/                      # Tests unitaires Node (node:test via tsx)
+├── scripts/                    # Scripts de build Windows, macOS M1–M5, Android Studio ZIP & icônes
+├── docs/screenshots/           # Emplacement des captures d'écran affichées dans ce README
+└── tests/                      # Tests unitaires et d'intégration (node:test via tsx)
 ```
 
 ---
@@ -76,7 +186,7 @@ npm run dev
 ### Commandes de vérification
 
 ```bash
-# Exécuter tous les tests unitaires
+# Exécuter tous les tests unitaires et d'intégration
 npm test
 
 # Vérifier les types TypeScript
@@ -90,33 +200,43 @@ npm run build
 
 ## Compilation des paquets Desktop & Mobile
 
-Les binaires compilés sont générés dans `releases/` (dossier ignoré par Git en raison de sa taille).
+Les paquets compilés sont enregistrés dans `releases/` (dossier ignoré par Git en raison de sa taille) avec leur manifeste SHA-256 (`releases/manifest.json`).
 
-### Windows (Installateurs `Setup.exe` x64 & ARM64)
-Génère `ClassMesh-P2P-1.0.0-win-x64-Setup.exe` et `ClassMesh-P2P-1.0.0-win-arm64-Setup.exe` dans `releases/` avec leur manifeste SHA-256 :
+### Windows (`Setup.exe` x64 & ARM64)
 
 ```bash
 npm run build:windows
 ```
 
-### Android (Accès anticipé Google Play & Compilation locale)
+Génère `ClassMesh-P2P-1.0.0-win-x64-Setup.exe` et `ClassMesh-P2P-1.0.0-win-arm64-Setup.exe`.
 
-L’application mobile est actuellement en **accès anticipé sur Google Play** :
+### macOS Apple Silicon (M1–M5)
+
+```bash
+npm run build:mac:dmg
+```
+
+- **Exécuté sur macOS** : génère un installateur `.dmg` natif Apple Silicon (`arm64`).
+- **Exécuté sur Linux** (sans `hdiutil`) : génère une archive POSIX vérifiée `ClassMesh-P2P-1.0.0-mac-arm64.tar.gz` contenant `ClassMesh P2P.app` et `LIRE-MOI-macOS-M1-M5.txt`.
+
+### Android (Accès anticipé Google Play & Projet Android Studio)
+
+L’application mobile est disponible en **accès anticipé sur Google Play** :
 1. Rejoignez d’abord le groupe des testeurs pour autoriser votre compte Google : [Google Group des testeurs](https://groups.google.com/g/testeurs_des_applications)
 2. Accédez ensuite au programme de test et installez l’application via Google Play : [Rejoindre le test Google Play](https://play.google.com/apps/testing/com.tictechdigital.classmesh)
 
-Pour compiler vous-même depuis les sources (`npm run build:android-studio` ou directement dans `android/`) :
+Pour générer le projet Android Studio autonome (`releases/ClassMesh-P2P-1.0.0-Android-Studio.zip`) :
 
 ```bash
 npm run build:android-studio
 ```
 
-Pour compiler directement depuis le dossier `android/` (avec Java 21 / Android SDK 36) :
+Pour compiler directement depuis `android/` (Java 21 / Android SDK 36) :
 
 ```bash
 cd android
 ./gradlew assembleDebug    # Génère l'APK de test
-./gradlew bundleRelease    # Génère l'AAB pour Google Play
+./gradlew bundleRelease    # Génère le .aab pour Google Play
 ```
 
 ---
@@ -131,9 +251,10 @@ Toutes les variables sont optionnelles. Voir [`.env.example`](.env.example) :
 | `CLASSMESH_CLASS_PIN` | PIN Étudiants personnalisé (aléatoire à 6 chiffres par défaut). |
 | `CLASSMESH_TEACHER_PIN` | PIN Professeur personnalisé (aléatoire à 6 chiffres par défaut). |
 | `CLASSMESH_STORAGE_DIR` | Dossier temporaire de stockage des fichiers partagés. |
-| `VITE_WINDOWS_X64_URL` | Lien direct externe (ex. GitHub Releases) vers l’installateur Windows x64 `.exe`. |
-| `VITE_WINDOWS_ARM64_URL` | Lien direct externe vers l’installateur Windows ARM64 `.exe`. |
-| `VITE_ANDROID_APK_URL` | Lien direct externe vers l’APK Android signé. |
+| `VITE_WINDOWS_X64_URL` | Lien externe (ex. GitHub Releases) vers l’installateur Windows x64 `.exe`. |
+| `VITE_WINDOWS_ARM64_URL` | Lien externe vers l’installateur Windows ARM64 `.exe`. |
+| `VITE_MACOS_ARM64_URL` | Lien externe vers l’installateur macOS Apple Silicon (`.dmg`). |
+| `VITE_ANDROID_APK_URL` | Lien externe vers l’APK Android signé. |
 | `VITE_PLAYSTORE_TEST_URL` | Lien d’inscription au programme testeur Google Play. |
 | `VITE_PLAYSTORE_GROUP_URL` | Lien vers le Google Group des testeurs pour l’accès anticipé. |
 | `VITE_PLAYSTORE_SIGNUP_URL` | Lien externe optionnel alternatif pour l’inscription testeur. |
@@ -143,8 +264,8 @@ Toutes les variables sont optionnelles. Voir [`.env.example`](.env.example) :
 ## Confidentialité & Sécurité
 
 - **100 % local et éphémère** : Tous les transferts transitent exclusivement sur votre réseau local (Wi-Fi / LAN / Hotspot). Aucun fichier, identifiant ou donnée n’est envoyé vers un serveur externe.
-- **Nettoyage automatique** : Les ressources partagées et la boîte de dépôt sont isolées dans un espace temporaire et supprimées à la fermeture du Hub.
-- **Protection contre les traversées de chemin** : Validation stricte des noms de fichiers, contrôle SHA-256 et jetons d’authentification par rôle (`host`, `teacher`, `student`).
+- **Nettoyage automatique** : Les ressources partagées sont isolées dans un espace temporaire et supprimées à la fermeture du Hub.
+- **Contrôles de sécurité** : Validation stricte des noms de fichiers (anti-traversée de chemin), vérification SHA-256 des transferts et jetons d’authentification par rôle (`host`, `teacher`, `student`).
 
 ---
 

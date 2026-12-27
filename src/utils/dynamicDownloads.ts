@@ -2,8 +2,8 @@ import type { AppDistributionConfig } from '../config/appDistribution.ts';
 import type { ClientArch, TargetOS } from '../types/mesh.ts';
 
 export interface MinimalReleaseArtifact {
-  id: 'android' | 'win-x64' | 'win-arm64';
-  platform: 'android' | 'windows';
+  id: 'android' | 'win-x64' | 'win-arm64' | 'mac-arm64';
+  platform: 'android' | 'windows' | 'macos';
   title: string;
   archLabel: string;
   kind: 'binary' | 'android_studio' | 'unavailable';
@@ -24,7 +24,7 @@ export interface DynamicDownloadCTA {
   badge: string;
   /** Resolved action kind */
   action:
-    | { type: 'catalog_item'; itemId: 'android' | 'win-x64' | 'win-arm64' }
+    | { type: 'catalog_item'; itemId: 'android' | 'win-x64' | 'win-arm64' | 'mac-arm64' }
     | { type: 'external_url'; url: string; label: string; isPlayStore: boolean }
     | { type: 'open_modal' };
   /** Optional secondary link (e.g. Play Store Testing opt-in alongside GitHub APK) */
@@ -185,12 +185,44 @@ export function resolveDynamicDownloadCTA(
     };
   }
 
+  if (clientOs === 'macos') {
+    const macItem = byId.get('mac-arm64');
+    const hasLocalMac = macItem?.kind === 'binary' && Boolean(macItem.downloadUrl);
+    const hasDmg = Boolean(macItem?.filename?.toLowerCase().endsWith('.dmg'));
+    const externalMacUrl = (distribution.macosArm64Url || '').trim();
+
+    return {
+      topBarLabel: 'Télécharger (macOS)',
+      primaryLabel: hasLocalMac
+        ? hasDmg
+          ? 'Installateur macOS Apple Silicon (.dmg)'
+          : 'Télécharger macOS Apple Silicon (.tar.gz)'
+        : 'Télécharger pour macOS (M1–M5)',
+      deviceSummary: hasLocalMac
+        ? hasDmg
+          ? 'Appareil détecté : Mac Apple Silicon (M1–M5) — Installateur natif (.dmg).'
+          : 'Appareil détecté : Mac Apple Silicon (M1–M5) — Bundle .app (.tar.gz) prêt à copier dans Applications.'
+        : 'Appareil détecté : macOS Apple Silicon (M1–M5).',
+      badge: 'Compatible MacBook M1–M5',
+      action: hasLocalMac
+        ? { type: 'catalog_item', itemId: 'mac-arm64' }
+        : externalMacUrl
+          ? {
+              type: 'external_url',
+              url: externalMacUrl,
+              label: 'Télécharger l’installateur macOS (.dmg)',
+              isPlayStore: false,
+            }
+          : { type: 'open_modal' },
+    };
+  }
+
   return {
     topBarLabel: 'Télécharger l’app',
-    primaryLabel: 'Télécharger l’application (Windows & Android)',
+    primaryLabel: 'Télécharger l’application (Windows, macOS & Android)',
     deviceSummary:
-      'Choisissez la version adaptée à vos appareils de classe (Windows AMD/Intel, Windows ARM64 ou Android).',
-    badge: 'Windows & Android',
+      'Choisissez la version adaptée à vos appareils (Windows x64/ARM64, macOS M1–M5 ou Android).',
+    badge: 'Windows, macOS & Android',
     action: { type: 'open_modal' },
   };
 }

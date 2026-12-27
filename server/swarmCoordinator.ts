@@ -72,6 +72,7 @@ interface ActiveLink {
 
 export class SwarmCoordinator {
   private peers = new Map<string, PeerPresence>();
+  private deviceIdByPeerId = new Map<string, string>();
   private sleepingSinceMs = new Map<string, number>();
   // fileId -> chunkIndex -> Set<peerId>
   private chunkOwners = new Map<string, Map<number, Set<string>>>();
@@ -81,8 +82,46 @@ export class SwarmCoordinator {
   private bytesSharedByPeers = 0;
   private activeLinks = new Map<string, ActiveLink>();
 
+  /**
+   * Cleans up stale sleeping duplicate peer entries when the same device reconnects
+   * right after a drop and receives a new session peerId.
+   * Only removes peers currently in 'sleeping' state — never touches another active device!
+   */
+  reconcileSleepingDuplicates(input: {
+    peerId: string;
+    deviceId?: string;
+    displayName: string;
+    role: UserRole;
+    os: TargetOS;
+  }): string[] {
+    const removedIds: string[] = [];
+    const targetName = input.displayName.trim().toLowerCase();
+
+    for (const [existingId, existingPeer] of Array.from(this.peers.entries())) {
+      if (existingId === input.peerId) continue;
+      if (existingPeer.connectionState !== 'sleeping') continue;
+
+      const existingDeviceId = this.deviceIdByPeerId.get(existingId);
+      const matchedByDeviceId = Boolean(input.deviceId && existingDeviceId === input.deviceId);
+      const matchedByIdentity =
+        !input.deviceId &&
+        !existingDeviceId &&
+        existingPeer.role === input.role &&
+        existingPeer.os === input.os &&
+        existingPeer.displayName.trim().toLowerCase() === targetName;
+
+      if (matchedByDeviceId || matchedByIdentity) {
+        this.removePeer(existingId);
+        removedIds.push(existingId);
+      }
+    }
+
+    return removedIds;
+  }
+
   registerPeer(input: {
     peerId: string;
+    deviceId?: string;
     displayName: string;
     role: UserRole;
     os: TargetOS;
@@ -90,6 +129,9 @@ export class SwarmCoordinator {
   }): PeerPresence {
     const existing = this.peers.get(input.peerId);
     this.sleepingSinceMs.delete(input.peerId);
+    if (input.deviceId) {
+      this.deviceIdByPeerId.set(input.peerId, input.deviceId);
+    }
     const peer: PeerPresence = {
       peerId: input.peerId,
       displayName: input.displayName,
@@ -152,6 +194,7 @@ export class SwarmCoordinator {
 
   removePeer(peerId: string): void {
     this.peers.delete(peerId);
+    this.deviceIdByPeerId.delete(peerId);
     this.sleepingSinceMs.delete(peerId);
     for (const fileMap of this.chunkOwners.values()) {
       for (const owners of fileMap.values()) {

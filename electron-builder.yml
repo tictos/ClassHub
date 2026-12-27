@@ -20,13 +20,33 @@ extraResources:
 mac:
   category: public.app-category.education
   identity: null
+  minimumSystemVersion: "13.0"
   artifactName: ClassMesh-P2P-${version}-mac-${arch}.${ext}
+  extendInfo:
+    NSLocalNetworkUsageDescription: ClassMesh P2P utilise le réseau local (Wi-Fi / Ethernet / partage de connexion) pour découvrir les appareils de la classe et transférer les fichiers hors-ligne.
+    NSBonjourServices:
+      - _http._tcp
+      - _classmesh._tcp
   target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
     - target: zip
       arch:
         - arm64
         - x64
   icon: public/pwa-512x512.png
+dmg:
+  title: ClassMesh P2P ${version}
+  artifactName: ClassMesh-P2P-${version}-mac-${arch}.${ext}
+  contents:
+    - x: 130
+      y: 220
+    - x: 410
+      y: 220
+      type: link
+      path: /Applications
 win:
   signAndEditExecutable: false
   artifactName: ClassMesh-P2P-${version}-win-${arch}.${ext}

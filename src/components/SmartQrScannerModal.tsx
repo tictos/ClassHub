@@ -348,11 +348,11 @@ export const SmartQrScannerModal: React.FC<SmartQrScannerModalProps> = ({
       aria-labelledby="smart-scanner-title"
       data-testid="smart-qr-scanner-modal"
     >
-      <div className="relative w-full max-w-lg rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden">
+      <div className="relative w-full max-w-lg rounded-2xl border border-slate-200 dark:border-[#24417f]/80 bg-white dark:bg-[#091224] shadow-2xl overflow-hidden">
         {/* Header */}
-        <div className="flex items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 px-4 sm:px-5 py-3.5 sm:py-4">
+        <div className="flex items-center justify-between gap-3 border-b border-slate-200 dark:border-[#1e3056] px-4 sm:px-5 py-3.5 sm:py-4">
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="rounded-lg bg-blue-50 dark:bg-blue-950/60 p-2 text-blue-600 dark:text-blue-400 shrink-0">
+            <div className="rounded-xl bg-blue-50 dark:bg-[#132a57] border border-blue-200 dark:border-[#2a54a6] p-2 text-blue-600 dark:text-[#6ea8ff] shrink-0">
               <QrCode className="w-5 h-5" aria-hidden="true" />
             </div>
             <div className="min-w-0">
@@ -362,7 +362,7 @@ export const SmartQrScannerModal: React.FC<SmartQrScannerModalProps> = ({
               >
                 Scanner le QR Code ou ouvrir un lien Hub
               </h2>
-              <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400">
+              <p className="text-[11px] sm:text-xs text-slate-500 dark:text-[#9cb0d4]">
                 Déjà sur le Wi-Fi → ouverture directe · Hors réseau → connexion Wi-Fi guidée
               </p>
             </div>
@@ -374,7 +374,7 @@ export const SmartQrScannerModal: React.FC<SmartQrScannerModalProps> = ({
               onClose();
             }}
             aria-label="Fermer le scanner QR"
-            className="rounded-lg border border-slate-200 dark:border-slate-700 p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0 cursor-pointer"
+            className="rounded-xl border border-slate-200 dark:border-[#24417f]/70 p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#13254a] shrink-0 cursor-pointer"
           >
             <X className="w-4 h-4" aria-hidden="true" />
           </button>
@@ -383,8 +383,8 @@ export const SmartQrScannerModal: React.FC<SmartQrScannerModalProps> = ({
         <div className="p-4 sm:p-5 space-y-5 max-h-[82vh] overflow-y-auto">
           {/* Status / Smart Auto-Join Feedback */}
           {stage.kind === 'probing' && (
-            <div className="rounded-xl border border-blue-200 dark:border-blue-900 bg-blue-50 dark:bg-blue-950/40 p-4 flex items-center gap-3 text-sm text-blue-900 dark:text-blue-200">
-              <Loader2 className="w-5 h-5 animate-spin shrink-0" aria-hidden="true" />
+            <div className="cm-card-blue rounded-xl p-4 flex items-center gap-3 text-sm text-blue-900 dark:text-blue-100">
+              <Loader2 className="w-5 h-5 animate-spin shrink-0 text-blue-600 dark:text-[#6ea8ff]" aria-hidden="true" />
               <div>
                 <div className="font-semibold">Vérification du réseau local…</div>
                 <div className="text-xs font-mono opacity-80">{stage.targetUrl}</div>
@@ -393,8 +393,8 @@ export const SmartQrScannerModal: React.FC<SmartQrScannerModalProps> = ({
           )}
 
           {stage.kind === 'requesting_wifi' && (
-            <div className="rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 p-4 flex items-start gap-3 text-sm text-emerald-950 dark:text-emerald-200">
-              <Wifi className="w-5 h-5 shrink-0 mt-0.5 animate-pulse" aria-hidden="true" />
+            <div className="cm-card-emerald rounded-xl p-4 flex items-start gap-3 text-sm text-emerald-950 dark:text-emerald-100">
+              <Wifi className="w-5 h-5 shrink-0 mt-0.5 animate-pulse text-emerald-600 dark:text-[#34d399]" aria-hidden="true" />
               <div className="space-y-1">
                 <div className="font-bold">Autorisation de connexion au Wi-Fi « {stage.ssid} »</div>
                 <p className="text-xs leading-relaxed">
@@ -405,8 +405,8 @@ export const SmartQrScannerModal: React.FC<SmartQrScannerModalProps> = ({
           )}
 
           {stage.kind === 'waiting_hub_after_wifi' && (
-            <div className="rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 p-4 flex items-center gap-3 text-sm text-emerald-950 dark:text-emerald-200">
-              <Loader2 className="w-5 h-5 animate-spin shrink-0" aria-hidden="true" />
+            <div className="cm-card-emerald rounded-xl p-4 flex items-center gap-3 text-sm text-emerald-950 dark:text-emerald-100">
+              <Loader2 className="w-5 h-5 animate-spin shrink-0 text-emerald-600 dark:text-[#34d399]" aria-hidden="true" />
               <div>
                 <div className="font-bold">Connecté au Wi-Fi « {stage.ssid} » !</div>
                 <div className="text-xs">
@@ -417,31 +417,31 @@ export const SmartQrScannerModal: React.FC<SmartQrScannerModalProps> = ({
           )}
 
           {stage.kind === 'manual_wifi_required' && (
-            <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 p-4 space-y-3 text-xs text-amber-950 dark:text-amber-200">
+            <div className="cm-card-amber rounded-xl p-4 space-y-3 text-xs text-amber-950 dark:text-amber-100">
               <div className="flex items-start gap-2.5">
-                <Wifi className="w-5 h-5 shrink-0 mt-0.5" aria-hidden="true" />
+                <Wifi className="w-5 h-5 shrink-0 mt-0.5 text-amber-600 dark:text-[#fbbf24]" aria-hidden="true" />
                 <div>
                   <div className="text-sm font-bold">
                     Rejoignez d’abord le Wi-Fi de l’Hôte
                   </div>
-                  <p className="mt-0.5 leading-relaxed">
+                  <p className="mt-0.5 leading-relaxed dark:text-[#d9be93]">
                     Vous n’êtes pas encore sur le réseau de l’Hôte. Connectez cet appareil au Wi-Fi ci-dessous : la page des fichiers s’ouvrira automatiquement dès que la connexion sera établie.
                   </p>
                 </div>
               </div>
 
-              <div className="rounded-lg border border-amber-200 dark:border-amber-900 bg-white dark:bg-slate-950 p-3 space-y-2">
+              <div className="cm-inset rounded-xl p-3 space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <div className="min-w-0 break-all">
-                    <span className="text-[11px] text-slate-500">Réseau Wi-Fi :</span>{' '}
+                    <span className="text-[11px] text-slate-500 dark:text-[#d9be93]">Réseau Wi-Fi :</span>{' '}
                     <strong className="font-mono text-slate-950 dark:text-white">{stage.ssid}</strong>
                   </div>
                   <button
                     type="button"
                     onClick={() => void handleCopy('ssid', stage.ssid)}
-                    className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 px-2 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200 shrink-0 cursor-pointer"
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-[#3c4b6e] px-2 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200 shrink-0 cursor-pointer"
                   >
-                    {copiedKey === 'ssid' ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                    {copiedKey === 'ssid' ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
                     {copiedKey === 'ssid' ? 'Copié' : 'Copier'}
                   </button>
                 </div>
@@ -449,15 +449,15 @@ export const SmartQrScannerModal: React.FC<SmartQrScannerModalProps> = ({
                 {stage.password && (
                   <div className="flex items-center justify-between gap-2">
                     <div className="min-w-0 break-all">
-                      <span className="text-[11px] text-slate-500">Mot de passe :</span>{' '}
+                      <span className="text-[11px] text-slate-500 dark:text-[#d9be93]">Mot de passe :</span>{' '}
                       <strong className="font-mono text-slate-950 dark:text-white">{stage.password}</strong>
                     </div>
                     <button
                       type="button"
                       onClick={() => void handleCopy('pass', stage.password || '')}
-                      className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 px-2 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200 shrink-0 cursor-pointer"
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-[#3c4b6e] px-2 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200 shrink-0 cursor-pointer"
                     >
-                      {copiedKey === 'pass' ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                      {copiedKey === 'pass' ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
                       {copiedKey === 'pass' ? 'Copié' : 'Copier'}
                     </button>
                   </div>
@@ -472,7 +472,7 @@ export const SmartQrScannerModal: React.FC<SmartQrScannerModalProps> = ({
                 <button
                   type="button"
                   onClick={() => void processPayload(stage.payload.joinUrl)}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white cursor-pointer w-full sm:w-auto"
+                  className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#e88c0d] hover:bg-[#f59e0b] px-3 py-1.5 text-xs font-bold text-[#140b02] cursor-pointer w-full sm:w-auto"
                 >
                   Je suis connecté
                   <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
@@ -482,12 +482,12 @@ export const SmartQrScannerModal: React.FC<SmartQrScannerModalProps> = ({
           )}
 
           {stage.kind === 'wifi_joined_scan_hub' && (
-            <div className="rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 p-4 space-y-2 text-xs text-emerald-950 dark:text-emerald-200">
+            <div className="cm-card-emerald rounded-xl p-4 space-y-2 text-xs text-emerald-950 dark:text-emerald-100">
               <div className="flex items-center gap-2 font-bold text-sm">
-                <ShieldCheck className="w-4 h-4" aria-hidden="true" />
+                <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-[#34d399]" aria-hidden="true" />
                 <span>Connecté au Wi-Fi « {stage.ssid} » !</span>
               </div>
-              <p>
+              <p className="dark:text-[#c7d7d0]">
                 Scannez maintenant le QR Code du Hub ou saisissez son adresse IP ci-dessous pour ouvrir les fichiers.
               </p>
             </div>
@@ -517,7 +517,7 @@ export const SmartQrScannerModal: React.FC<SmartQrScannerModalProps> = ({
 
           {/* Camera Preview Area */}
           <div className="space-y-2.5">
-            <div className="relative overflow-hidden rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-950 aspect-[16/10] flex items-center justify-center">
+            <div className="relative overflow-hidden rounded-xl border border-slate-200 dark:border-[#24417f] bg-[#040914] aspect-[16/10] flex items-center justify-center">
               <video
                 ref={videoRef}
                 playsInline
@@ -528,18 +528,18 @@ export const SmartQrScannerModal: React.FC<SmartQrScannerModalProps> = ({
 
               {cameraActive ? (
                 <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-                  <div className="w-44 h-44 rounded-2xl border-2 border-emerald-400/90 shadow-[0_0_0_9999px_rgba(2,6,23,0.45)]" />
+                  <div className="w-44 h-44 rounded-2xl border-2 border-[#34d399]/90 shadow-[0_0_0_9999px_rgba(2,6,23,0.45)]" />
                 </div>
               ) : (
                 <div className="p-6 text-center space-y-3">
-                  <Camera className="w-8 h-8 text-slate-400 mx-auto" aria-hidden="true" />
-                  <p className="text-xs text-slate-300 max-w-xs mx-auto">
+                  <Camera className="w-8 h-8 text-[#7e98c4] mx-auto" aria-hidden="true" />
+                  <p className="text-xs text-[#9cb0d4] max-w-xs mx-auto">
                     Visez le QR Code intelligent affiché sur l’appareil Hôte.
                   </p>
                   <button
                     type="button"
                     onClick={() => void startCamera()}
-                    className="inline-flex items-center justify-center gap-2 rounded-lg bg-blue-600 hover:bg-blue-700 px-4 py-2 text-xs font-semibold text-white transition-colors cursor-pointer"
+                    className="inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 hover:bg-blue-500 px-4 py-2 text-xs font-semibold text-white transition-colors cursor-pointer"
                   >
                     <Camera className="w-4 h-4" aria-hidden="true" />
                     Activer la caméra
@@ -549,12 +549,12 @@ export const SmartQrScannerModal: React.FC<SmartQrScannerModalProps> = ({
             </div>
 
             {cameraActive && (
-              <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+              <div className="flex items-center justify-between text-xs text-slate-500 dark:text-[#9cb0d4]">
                 <span>Analyse QR en direct…</span>
                 <button
                   type="button"
                   onClick={stopCamera}
-                  className="font-semibold text-slate-700 dark:text-slate-300 hover:underline cursor-pointer"
+                  className="font-semibold text-slate-700 dark:text-slate-200 hover:underline cursor-pointer"
                 >
                   Couper la caméra
                 </button>
@@ -562,7 +562,7 @@ export const SmartQrScannerModal: React.FC<SmartQrScannerModalProps> = ({
             )}
 
             {cameraError && (
-              <p className="text-xs text-amber-700 dark:text-amber-300">{cameraError}</p>
+              <p className="text-xs text-amber-700 dark:text-[#fbbf24]">{cameraError}</p>
             )}
           </div>
 
@@ -573,18 +573,18 @@ export const SmartQrScannerModal: React.FC<SmartQrScannerModalProps> = ({
               if (!manualInput.trim()) return;
               void processPayload(manualInput);
             }}
-            className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2.5"
+            className="pt-4 border-t border-slate-200 dark:border-[#1e3056] space-y-2.5"
           >
             <label
               htmlFor="smart-join-url-input"
-              className="block text-xs font-semibold text-slate-700 dark:text-slate-300"
+              className="block text-xs font-semibold text-slate-700 dark:text-[#c7d4eb]"
             >
               Ou saisir / coller directement le lien généré par l’Hôte
             </label>
             <div className="flex flex-col sm:flex-row gap-2">
               <div className="relative flex-1">
                 <Link2
-                  className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                  className="w-4 h-4 text-slate-400 dark:text-[#7e98c4] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
                   aria-hidden="true"
                 />
                 <input
@@ -593,13 +593,13 @@ export const SmartQrScannerModal: React.FC<SmartQrScannerModalProps> = ({
                   value={manualInput}
                   onChange={(e) => setManualInput(e.target.value)}
                   placeholder="Ex. http://192.168.137.1:3000"
-                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-9 pr-3 py-2.5 text-sm font-mono text-slate-950 dark:text-white placeholder:font-sans placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                  className="cm-inset w-full rounded-xl pl-9 pr-3 py-2.5 text-sm font-mono text-slate-950 dark:text-white placeholder:font-sans placeholder:text-slate-400 dark:placeholder:text-[#6f85ad] focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/25"
                 />
               </div>
               <button
                 type="submit"
                 disabled={!manualInput.trim()}
-                className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-slate-950 dark:bg-white hover:bg-slate-800 dark:hover:bg-slate-200 disabled:opacity-50 px-4 py-2.5 text-xs font-semibold text-white dark:text-slate-950 transition-colors whitespace-nowrap cursor-pointer min-h-[42px]"
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 dark:bg-[#e2e8f0] dark:hover:bg-white disabled:opacity-50 px-4 py-2.5 text-xs font-bold text-white dark:text-[#081122] transition-colors whitespace-nowrap cursor-pointer min-h-[42px]"
               >
                 Ouvrir le lien
                 <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />

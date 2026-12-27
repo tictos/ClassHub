@@ -1,0 +1,335 @@
+<!DOCTYPE html><html lang="fr"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Topologie &amp; Transfert P2P — ClassMesh</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'primary': '#B4C5FF',
+        'on-primary': '#002A78',
+        'primary-container': '#2563EB',
+        'on-primary-container': '#EEEFFF',
+        'host-surface': '#101E42',
+        'host-border': '#2563EB',
+        'secondary': '#68DBA9',
+        'on-secondary': '#003825',
+        'secondary-container': '#25A475',
+        'on-secondary-container': '#002114',
+        'student-surface': '#0B2921',
+        'student-border': '#25A475',
+        'tertiary': '#FFB95F',
+        'on-tertiary': '#472A00',
+        'tertiary-container': '#D97706',
+        'on-tertiary-container': '#0D1322',
+        'prof-surface': '#291D0B',
+        'prof-border': '#D97706',
+        'error': '#FFB4AB',
+        'on-error': '#690005',
+        'error-container': '#93000A',
+        'on-error-container': '#FFDAD6',
+        'background': '#0D1322',
+        'on-background': '#DDE2F8',
+        'surface': '#0D1322',
+        'surface-dim': '#0D1322',
+        'surface-bright': '#33394A',
+        'surface-container-lowest': '#080E1D',
+        'surface-container-low': '#151B2B',
+        'surface-container': '#191F2F',
+        'surface-container-high': '#242A3A',
+        'surface-container-highest': '#2F3445',
+        'on-surface': '#DDE2F8',
+        'surface-variant': '#434655',
+        'on-surface-variant': '#C3C6D7',
+        'outline': '#8D90A0',
+        'outline-variant': '#434655',
+        'inverse-surface': '#DDE2F8',
+        'inverse-on-surface': '#2A3040',
+        'inverse-primary': '#0053DB',
+        'shadow': '#000000',
+        'scrim': '#000000',
+      },
+      borderRadius: {
+        'sm': '6px',
+        'DEFAULT': '10px',
+        'md': '12px',
+        'lg': '16px',
+        'xl': '20px',
+        'full': '9999px',
+      },
+      spacing: {
+        'gutter-xs': '4px',
+        'gutter-sm': '8px',
+        'gutter-md': '16px',
+        'gutter-lg': '24px',
+        'gutter-xl': '32px',
+        'section': '40px',
+        'page-margin': '24px',
+      },
+      fontFamily: {
+        'display': ['"Red Hat Display"', 'sans-serif'],
+        'headline': ['"Red Hat Display"', 'sans-serif'],
+        'title': ['"Radio Canada Big"', 'sans-serif'],
+        'body': ['"Radio Canada Big"', 'sans-serif'],
+        'label': ['"Radio Canada Big"', 'sans-serif'],
+        'mono': ['"Fira Code"', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['40px', { lineHeight: '46px', letterSpacing: '-0.75px', fontWeight: '800' }],
+        'display-lg-mobile': ['28px', { lineHeight: '34px', letterSpacing: '-0.5px', fontWeight: '800' }],
+        'headline-lg': ['28px', { lineHeight: '34px', letterSpacing: '-0.25px', fontWeight: '700' }],
+        'headline-md': ['22px', { lineHeight: '28px', letterSpacing: '0px', fontWeight: '700' }],
+        'title-lg': ['18px', { lineHeight: '24px', letterSpacing: '0px', fontWeight: '700' }],
+        'title-md': ['16px', { lineHeight: '22px', letterSpacing: '0px', fontWeight: '600' }],
+        'body-lg': ['15px', { lineHeight: '22px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-lg': ['14px', { lineHeight: '18px', letterSpacing: '0.1px', fontWeight: '600' }],
+        'label-sm': ['12px', { lineHeight: '16px', letterSpacing: '0.2px', fontWeight: '600' }],
+        'mono-md': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '500' }],
+      },
+      transitionDuration: {
+        'state-change': '120ms',
+        'surface-enter': '220ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Red+Hat+Display:wght@700;800&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Radio+Canada+Big:wght@400;600&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@500&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; }
+    @keyframes hubPulse {
+      0% { transform: scale(0.92); opacity: 0.65; }
+      70% { transform: scale(1.26); opacity: 0; }
+      100% { transform: scale(1.26); opacity: 0; }
+    }
+    @keyframes dashFlow {
+      to { stroke-dashoffset: -28; }
+    }
+    .hub-ring {
+      transform-box: fill-box;
+      transform-origin: center;
+      animation: hubPulse 2.4s cubic-bezier(0.2, 0, 0, 1) infinite;
+    }
+    .flow-line {
+      stroke-dasharray: 7 7;
+      animation: dashFlow 1.1s linear infinite;
+    }
+    .flow-dimmed {
+      opacity: 0.16;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface antialiased">
+  <div class="w-full rounded-xl bg-gradient-to-br from-host-surface via-surface to-student-surface border border-outline-variant p-gutter-lg flex flex-col gap-gutter-md">
+
+    <!-- Header & Interactive Mode Switcher -->
+    <div class="flex flex-wrap items-center justify-between gap-gutter-sm">
+      <div class="flex items-center gap-gutter-sm">
+        <span class="material-symbols-outlined text-title-lg text-secondary" aria-hidden="true">hub</span>
+        <span class="font-headline text-title-lg text-on-surface">Topologie &amp; sens des transferts</span>
+        <span class="inline-flex items-center gap-gutter-xs rounded-full bg-secondary-container text-on-secondary-container px-gutter-sm py-gutter-xs font-label text-label-sm">
+          100% Local
+        </span>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-gutter-xs" role="tablist" aria-label="Filtrer les flux réseau">
+        <button type="button" data-mode="all" class="mode-btn rounded-md px-gutter-sm py-gutter-xs font-label text-label-sm bg-primary-container text-on-primary-container transition-colors duration-state-change">Tous les flux</button>
+        <button type="button" data-mode="broadcast" class="mode-btn rounded-md px-gutter-sm py-gutter-xs font-label text-label-sm bg-surface-container text-on-surface-variant border border-outline-variant hover:text-on-surface transition-colors duration-state-change">Diffusion cours</button>
+        <button type="button" data-mode="collect" class="mode-btn rounded-md px-gutter-sm py-gutter-xs font-label text-label-sm bg-surface-container text-on-surface-variant border border-outline-variant hover:text-on-surface transition-colors duration-state-change">Collecte devoirs</button>
+        <button type="button" data-mode="p2p" class="mode-btn rounded-md px-gutter-sm py-gutter-xs font-label text-label-sm bg-surface-container text-on-surface-variant border border-outline-variant hover:text-on-surface transition-colors duration-state-change">Entraide P2P</button>
+      </div>
+    </div>
+
+    <!-- Animated SVG Topology Canvas -->
+    <div class="rounded-lg bg-surface-container-lowest border border-outline-variant p-gutter-sm">
+      <svg id="topology-svg" viewBox="0 0 720 340" class="w-full h-auto block" role="img" aria-label="Animation de la topologie réseau ClassMesh où l&#39;initiateur héberge le Hub Local">
+        <defs>
+          <marker id="arrow-cobalt" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#618BFF"></path>
+          </marker>
+          <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#FFB95F"></path>
+          </marker>
+          <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#68DBA9"></path>
+          </marker>
+
+          <path id="path-hub-s1" d="M 248 148 Q 368 82 486 72"></path>
+          <path id="path-hub-s2" d="M 248 170 L 486 170"></path>
+          <path id="path-hub-s3" d="M 248 192 Q 368 258 486 268"></path>
+          <path id="path-s1-hub" d="M 486 86 Q 372 104 248 158"></path>
+          <path id="path-s3-hub" d="M 486 254 Q 372 236 248 182"></path>
+          <path id="path-p2p-12" d="M 564 108 L 564 137"></path>
+          <path id="path-p2p-23" d="M 564 203 L 564 232"></path>
+        </defs>
+
+        <!-- Background Mesh Radar Rings centered on Host/Hub -->
+        <circle cx="165" cy="170" r="148" fill="none" stroke="#1E293B" stroke-width="1" stroke-dasharray="4 6"></circle>
+        <circle cx="165" cy="170" r="102" fill="none" stroke="#1E293B" stroke-width="1"></circle>
+
+        <!-- FLOW GROUP 1: BROADCAST (Host/Hub -> Students) -->
+        <g data-flow="broadcast" class="flow-group transition-opacity duration-surface-enter">
+          <use href="#path-hub-s1" fill="none" stroke="#618BFF" stroke-width="2.5" class="flow-line" marker-end="url(#arrow-cobalt)"></use>
+          <use href="#path-hub-s2" fill="none" stroke="#618BFF" stroke-width="2.5" class="flow-line" marker-end="url(#arrow-cobalt)"></use>
+          <use href="#path-hub-s3" fill="none" stroke="#618BFF" stroke-width="2.5" class="flow-line" marker-end="url(#arrow-cobalt)"></use>
+
+          <circle r="5" fill="#618BFF">
+            <animateMotion dur="1.7s" begin="-0.1s" repeatCount="indefinite">
+              <mpath href="#path-hub-s1"></mpath>
+            </animateMotion>
+          </circle>
+          <circle r="5" fill="#618BFF">
+            <animateMotion dur="1.45s" begin="-0.45s" repeatCount="indefinite">
+              <mpath href="#path-hub-s2"></mpath>
+            </animateMotion>
+          </circle>
+          <circle r="5" fill="#618BFF">
+            <animateMotion dur="1.7s" begin="-0.85s" repeatCount="indefinite">
+              <mpath href="#path-hub-s3"></mpath>
+            </animateMotion>
+          </circle>
+        </g>
+
+        <!-- FLOW GROUP 2: COLLECT (Students -> Host/Hub) -->
+        <g data-flow="collect" class="flow-group transition-opacity duration-surface-enter">
+          <use href="#path-s1-hub" fill="none" stroke="#FFB95F" stroke-width="2.2" class="flow-line" marker-end="url(#arrow-amber)"></use>
+          <use href="#path-s3-hub" fill="none" stroke="#FFB95F" stroke-width="2.2" class="flow-line" marker-end="url(#arrow-amber)"></use>
+
+          <circle r="4.5" fill="#FFB95F">
+            <animateMotion dur="1.9s" begin="-0.3s" repeatCount="indefinite">
+              <mpath href="#path-s1-hub"></mpath>
+            </animateMotion>
+          </circle>
+          <circle r="4.5" fill="#FFB95F">
+            <animateMotion dur="2.0s" begin="-1.1s" repeatCount="indefinite">
+              <mpath href="#path-s3-hub"></mpath>
+            </animateMotion>
+          </circle>
+        </g>
+
+        <!-- FLOW GROUP 3: P2P MESH (Student <-> Student) -->
+        <g data-flow="p2p" class="flow-group transition-opacity duration-surface-enter">
+          <use href="#path-p2p-12" fill="none" stroke="#68DBA9" stroke-width="2.5" class="flow-line" marker-start="url(#arrow-emerald)" marker-end="url(#arrow-emerald)"></use>
+          <use href="#path-p2p-23" fill="none" stroke="#68DBA9" stroke-width="2.5" class="flow-line" marker-start="url(#arrow-emerald)" marker-end="url(#arrow-emerald)"></use>
+
+          <circle r="4" fill="#68DBA9">
+            <animateMotion dur="1.2s" repeatCount="indefinite">
+              <mpath href="#path-p2p-12"></mpath>
+            </animateMotion>
+          </circle>
+          <circle r="4" fill="#68DBA9">
+            <animateMotion dur="1.2s" begin="-0.5s" repeatCount="indefinite">
+              <mpath href="#path-p2p-23"></mpath>
+            </animateMotion>
+          </circle>
+        </g>
+
+        <!-- NODE: INITIATEUR HÉBERGEANT LE HUB (Cobalt + Amber role badge) -->
+        <g transform="translate(80, 112)">
+          <circle cx="85" cy="58" r="76" fill="none" stroke="#2563EB" stroke-width="2" class="hub-ring"></circle>
+          <rect width="170" height="116" rx="16" fill="#101E42" stroke="#2563EB" stroke-width="2.5"></rect>
+          <rect x="18" y="12" width="134" height="22" rx="11" fill="#291D0B" stroke="#D97706" stroke-width="1"></rect>
+          <text x="85" y="27" text-anchor="middle" fill="#FFB95F" font-family="Radio Canada Big, sans-serif" font-size="10" font-weight="600">Initiateur · Professeur</text>
+          <text x="85" y="57" text-anchor="middle" fill="#B4C5FF" font-family="Red Hat Display, sans-serif" font-size="16" font-weight="800">Hub Local</text>
+          <text x="85" y="77" text-anchor="middle" fill="#68DBA9" font-family="Fira Code, monospace" font-size="11">48 Mo/s</text>
+          <text x="85" y="98" text-anchor="middle" fill="#C3C6D7" font-family="Radio Canada Big, sans-serif" font-size="10">Hébergé sur ce poste</text>
+        </g>
+
+        <!-- NODES: ÉTUDIANTS (Emerald) -->
+        <g transform="translate(490, 44)">
+          <rect width="148" height="60" rx="12" fill="#0B2921" stroke="#25A475" stroke-width="2"></rect>
+          <text x="74" y="25" text-anchor="middle" fill="#68DBA9" font-family="Radio Canada Big, sans-serif" font-size="12" font-weight="600">Camille L.</text>
+          <text x="74" y="44" text-anchor="middle" fill="#C3C6D7" font-family="Radio Canada Big, sans-serif" font-size="10">Android · Connecté</text>
+        </g>
+
+        <g transform="translate(490, 140)">
+          <rect width="148" height="60" rx="12" fill="#0B2921" stroke="#25A475" stroke-width="2"></rect>
+          <text x="74" y="25" text-anchor="middle" fill="#68DBA9" font-family="Radio Canada Big, sans-serif" font-size="12" font-weight="600">Lucas M.</text>
+          <text x="74" y="44" text-anchor="middle" fill="#C3C6D7" font-family="Radio Canada Big, sans-serif" font-size="10">Windows 11 · Connecté</text>
+        </g>
+
+        <g transform="translate(490, 236)">
+          <rect width="148" height="60" rx="12" fill="#0B2921" stroke="#25A475" stroke-width="2"></rect>
+          <text x="74" y="25" text-anchor="middle" fill="#68DBA9" font-family="Radio Canada Big, sans-serif" font-size="12" font-weight="600">Sarah K.</text>
+          <text x="74" y="44" text-anchor="middle" fill="#C3C6D7" font-family="Radio Canada Big, sans-serif" font-size="10">Android · Relais P2P</text>
+        </g>
+      </svg>
+    </div>
+
+    <!-- Legend -->
+    <div class="flex flex-wrap items-center justify-between gap-gutter-md text-label-sm font-label">
+      <div class="flex flex-wrap items-center gap-gutter-md">
+        <span class="inline-flex items-center gap-gutter-xs text-primary">
+          <span class="w-2.5 h-2.5 rounded-full bg-primary-container inline-block"></span>
+          Hôte (Hub) → Étudiants (Diffusion cours)
+        </span>
+        <span class="inline-flex items-center gap-gutter-xs text-tertiary">
+          <span class="w-2.5 h-2.5 rounded-full bg-tertiary-container inline-block"></span>
+          Étudiants → Hôte (Collecte devoirs)
+        </span>
+        <span class="inline-flex items-center gap-gutter-xs text-secondary">
+          <span class="w-2.5 h-2.5 rounded-full bg-secondary-container inline-block"></span>
+          Étudiants ↔ Étudiants (Entraide P2P)
+        </span>
+      </div>
+      <span id="flow-caption" class="font-body text-label-sm text-on-surface-variant">L&#39;initiateur héberge le Hub et centralise les échanges locaux</span>
+    </div>
+
+  </div>
+
+  <script>
+    (function () {
+      const buttons = document.querySelectorAll('.mode-btn');
+      const groups = document.querySelectorAll('.flow-group');
+      const caption = document.getElementById('flow-caption');
+      const captions = {
+        all: "L'initiateur héberge le Hub et centralise les échanges locaux",
+        broadcast: "Diffusion : l'initiateur du Hub distribue les cours vers chaque appareil",
+        collect: "Collecte : les étudiants déposent leurs devoirs directement sur l'hôte",
+        p2p: "Entraide P2P : les étudiants se relaient les fichiers en direct sans internet"
+      };
+
+      buttons.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          const mode = btn.getAttribute('data-mode');
+          buttons.forEach(function (b) {
+            const active = b.getAttribute('data-mode') === mode;
+            b.className = active
+              ? 'mode-btn rounded-md px-gutter-sm py-gutter-xs font-label text-label-sm bg-primary-container text-on-primary-container transition-colors duration-state-change'
+              : 'mode-btn rounded-md px-gutter-sm py-gutter-xs font-label text-label-sm bg-surface-container text-on-surface-variant border border-outline-variant hover:text-on-surface transition-colors duration-state-change';
+          });
+          groups.forEach(function (g) {
+            const flow = g.getAttribute('data-flow');
+            if (mode === 'all' || flow === mode) {
+              g.classList.remove('flow-dimmed');
+            } else {
+              g.classList.add('flow-dimmed');
+            }
+          });
+          if (caption && captions[mode]) {
+            caption.textContent = captions[mode];
+          }
+        });
+      });
+    })();
+  </script>
+
+
+</body></html>

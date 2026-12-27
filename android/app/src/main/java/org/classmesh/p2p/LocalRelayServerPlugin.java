@@ -3,9 +3,17 @@ package org.classmesh.p2p;
 import android.app.Activity;
 import android.content.ClipData;
 import android.content.ContentResolver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
+import android.net.ConnectivityManager;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
+import android.os.ParcelFileDescriptor;
 import android.provider.OpenableColumns;
 
 import androidx.activity.result.ActivityResult;
@@ -21,12 +29,14 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import java.io.BufferedInputStream;
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
+import java.net.BindException;
 import java.net.HttpURLConnection;
 import java.net.Inet4Address;
 import java.net.InetAddress;
@@ -35,11 +45,13 @@ import java.net.NetworkInterface;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URL;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Enumeration;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -50,37 +62,49 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Zero-dependency embedded local HTTP/1.1 Relay Server for Android Cascade Wave 2+.
- * Pairs with LocalOnlyHotspotPlugin so any Android student phone that finished downloading
- * Wave 1 files can immediately serve them to 8–12 Wave 2 classmates over its own ephemeral
- * Xender-style Wi-Fi — with full RFC 7233 HTTP Range streaming & SHA-256 verification.
- * Wave 2 classmates only need a regular browser (or the ClassMesh Android app) — zero router required!
+ * Zero-dependency embedded local HTTP/1.1 Relay Server for Android sharing & Cascade Wave 2+.
+ * Uses fixed Xender-standard port 33455 while always resolving this device's real, unique
+ * connection-specific IPv4 address (never a static hardcoded placeholder IP across phones).
+ * Supports zero-copy content:// URI streaming + RFC 7233 HTTP Range up to multi-TB (1 To+) files.
  */
 @CapacitorPlugin(name = "LocalRelayServer")
 public class LocalRelayServerPlugin extends Plugin {
 
-    private static final int DEFAULT_PORT = 8088;
+    private static final int DEFAULT_PORT = 33455;
+    private static final long SYNC_HASH_THRESHOLD_BYTES = 256L * 1024L * 1024L;
+    private static final int STREAM_BUFFER_BYTES = 256 * 1024;
     private static final Pattern RANGE_PATTERN = Pattern.compile("^bytes=(\\d*)-(\\d*)$");
 
     private static final class RelayEntry {
         final String id;
         final String name;
         final String mimeType;
-        final String sha256;
+        volatile String sha256;
         final long size;
         final File diskFile;
+        final Uri contentUri;
 
-        RelayEntry(String id, String name, String mimeType, String sha256, long size, File diskFile) {
+        RelayEntry(
+            String id,
+            String name,
+            String mimeType,
+            String sha256,
+            long size,
+            File diskFile,
+            Uri contentUri
+        ) {
             this.id = id;
             this.name = name;
             this.mimeType = mimeType;
-            this.sha256 = sha256;
+            this.sha256 = sha256 != null ? sha256 : "";
             this.size = size;
             this.diskFile = diskFile;
+            this.contentUri = contentUri;
         }
     }
 
     private final Map<String, RelayEntry> files = new ConcurrentHashMap<>();
+    private final ExecutorService backgroundHasher = Executors.newSingleThreadExecutor();
     private volatile ServerSocket serverSocket;
     private volatile boolean running = false;
     private volatile int activePort = DEFAULT_PORT;
@@ -110,6 +134,13 @@ public class LocalRelayServerPlugin extends Plugin {
     }
 
     private static String formatBytes(long bytes) {
+        if (bytes >= 1024L * 1024L * 1024L * 1024L) {
+            return String.format(
+                java.util.Locale.FRANCE,
+                "%.2f To",
+                bytes / (1024.0 * 1024.0 * 1024.0 * 1024.0)
+            );
+        }
         if (bytes >= 1024L * 1024L * 1024L) {
             return String.format(java.util.Locale.FRANCE, "%.2f Go", bytes / (1024.0 * 1024.0 * 1024.0));
         }
@@ -120,24 +151,36 @@ public class LocalRelayServerPlugin extends Plugin {
     }
 
     private static boolean isExcludedInterface(String lowerName) {
+        if (lowerName == null) return false;
         return lowerName.startsWith("rmnet")
+            || lowerName.startsWith("v4-rmnet")
             || lowerName.startsWith("ccmni")
             || lowerName.startsWith("pdp")
             || lowerName.startsWith("clat")
             || lowerName.startsWith("tun")
             || lowerName.startsWith("tap")
+            || lowerName.startsWith("wg")
+            || lowerName.startsWith("tailscale")
+            || lowerName.startsWith("ipsec")
+            || lowerName.startsWith("ppp")
             || lowerName.startsWith("dummy")
             || lowerName.startsWith("lo");
     }
 
     private static boolean isPrivateIpv4(String ip) {
-        return ip.startsWith("192.168.") || ip.startsWith("10.")
+        return ip.startsWith("192.168.")
+            || ip.startsWith("10.")
             || ip.matches("^172\\.(1[6-9]|2\\d|3[0-1])\\..*");
     }
 
     private static boolean isSoftApInterfaceName(String lowerName) {
+        if (lowerName == null) return false;
         return lowerName.contains("swlan")
             || lowerName.contains("softap")
+            || lowerName.contains("bridged_ap")
+            || lowerName.contains("ap_br")
+            || lowerName.contains("wifi_ap")
+            || lowerName.startsWith("sap")
             || lowerName.startsWith("ap")
             || lowerName.contains("_ap")
             || lowerName.contains("-ap")
@@ -149,18 +192,24 @@ public class LocalRelayServerPlugin extends Plugin {
     }
 
     private static int scoreLocalIp(String lowerName, String ip) {
-        if (!isPrivateIpv4(ip) || isExcludedInterface(lowerName)) return -1;
+        if (ip == null || !isPrivateIpv4(ip) || isExcludedInterface(lowerName)) return -1;
 
+        boolean hotspotRunning = LocalOnlyHotspotPlugin.isHotspotRunning();
+        boolean newlyCreatedForHotspot = LocalOnlyHotspotPlugin.isNewlyCreatedHotspotInterfaceIp(lowerName, ip);
         boolean isSoftApName = isSoftApInterfaceName(lowerName);
         boolean isGatewayOne = ip.endsWith(".1");
 
-        if (isSoftApName && isGatewayOne) return 120;
-        if (isSoftApName) return 100;
-        if (ip.equals("192.168.43.1") || ip.equals("192.168.49.1")) return 95;
+        // Top priority: the exact dynamic interface/IP that appeared after starting LocalOnlyHotspot
+        if (newlyCreatedForHotspot && isSoftApName) return 240;
+        if (newlyCreatedForHotspot) return 210;
+
+        if (hotspotRunning && isSoftApName && isGatewayOne) return 150;
+        if (isSoftApName && isGatewayOne) return 130;
+        if (isSoftApName) return 110;
         if ((ip.startsWith("192.168.") || ip.startsWith("10.")) && isGatewayOne) return 80;
-        if (ip.startsWith("192.168.43.") || ip.startsWith("192.168.49.")) return 70;
-        if (lowerName.startsWith("wlan") || lowerName.contains("wifi")) return 40;
-        return 20;
+        if (lowerName.startsWith("wlan") || lowerName.contains("wifi")) return 50;
+        if (lowerName.startsWith("eth")) return 40;
+        return 25;
     }
 
     private static final class ScoredIp {
@@ -173,8 +222,10 @@ public class LocalRelayServerPlugin extends Plugin {
         }
     }
 
-    private static List<String> detectCandidateLocalIps() {
-        List<ScoredIp> candidates = new ArrayList<>();
+    private static List<String> detectCandidateLocalIps(Context ctx) {
+        Map<String, Integer> bestScoreByIp = new LinkedHashMap<>();
+
+        // 1. Standard Java NetworkInterface enumeration (includes SoftAP / bridge / wlan / p2p)
         try {
             Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
             while (ifaces != null && ifaces.hasMoreElements()) {
@@ -187,35 +238,78 @@ public class LocalRelayServerPlugin extends Plugin {
                     if (ip == null) continue;
                     int score = scoreLocalIp(name, ip);
                     if (score > 0) {
-                        candidates.add(new ScoredIp(ip, score));
+                        Integer prev = bestScoreByIp.get(ip);
+                        if (prev == null || score > prev) {
+                            bestScoreByIp.put(ip, score);
+                        }
                     }
                 }
             }
         } catch (Exception ignored) {
-            // Fall through to default
+            // Continue with ConnectivityManager discovery
         }
-        Collections.sort(candidates, (a, b) -> Integer.compare(b.score, a.score));
-        List<String> ordered = new ArrayList<>();
-        for (ScoredIp item : candidates) {
-            if (!ordered.contains(item.ip)) {
-                ordered.add(item.ip);
+
+        // 2. Android ConnectivityManager LinkProperties discovery (excludes Cellular & VPN explicitly)
+        if (ctx != null) {
+            try {
+                ConnectivityManager cm = (ConnectivityManager) ctx.getApplicationContext()
+                    .getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm != null) {
+                    for (Network network : cm.getAllNetworks()) {
+                        NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+                        if (caps == null) continue;
+                        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                            || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                            continue;
+                        }
+                        if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                            && !caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                            && !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI_AWARE)) {
+                            continue;
+                        }
+                        LinkProperties lp = cm.getLinkProperties(network);
+                        if (lp == null) continue;
+                        String ifaceName = lp.getInterfaceName() != null
+                            ? lp.getInterfaceName().toLowerCase(java.util.Locale.ROOT)
+                            : "wlan";
+                        for (LinkAddress la : lp.getLinkAddresses()) {
+                            InetAddress addr = la.getAddress();
+                            if (!(addr instanceof Inet4Address) || addr.isLoopbackAddress()) continue;
+                            String ip = addr.getHostAddress();
+                            if (ip == null) continue;
+                            int score = scoreLocalIp(ifaceName, ip);
+                            if (score > 0) {
+                                Integer prev = bestScoreByIp.get(ip);
+                                if (prev == null || score > prev) {
+                                    bestScoreByIp.put(ip, score);
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+                // Ignore restricted OEM ConnectivityManager calls
             }
         }
-        if (ordered.isEmpty()) {
-            ordered.add("192.168.43.1");
+
+        List<ScoredIp> candidates = new ArrayList<>(bestScoreByIp.size());
+        for (Map.Entry<String, Integer> entry : bestScoreByIp.entrySet()) {
+            candidates.add(new ScoredIp(entry.getKey(), entry.getValue()));
+        }
+        Collections.sort(candidates, (a, b) -> Integer.compare(b.score, a.score));
+
+        List<String> ordered = new ArrayList<>(candidates.size());
+        for (ScoredIp item : candidates) {
+            ordered.add(item.ip);
         }
         return ordered;
     }
 
-    /**
-     * Prefers Android LocalOnlyHotspot / SoftAP gateway IP (swlan*, ap*, wlan1/2, 192.168.x.1),
-     * excluding cellular/VPN interfaces (rmnet*, ccmni*, tun*) and falling back safely.
-     */
-    private static String detectBestLocalIp() {
-        return detectCandidateLocalIps().get(0);
-    }
+    private static boolean hasPreferredHotspotOrLanIp(Context ctx) {
+        List<String> ips = detectCandidateLocalIps(ctx);
+        if (ips.isEmpty()) return false;
+        if (!LocalOnlyHotspotPlugin.isHotspotRunning()) return true;
 
-    private static boolean hasSoftApGatewayIp() {
         try {
             Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
             while (ifaces != null && ifaces.hasMoreElements()) {
@@ -225,7 +319,7 @@ public class LocalRelayServerPlugin extends Plugin {
                 for (InetAddress addr : Collections.list(iface.getInetAddresses())) {
                     if (!(addr instanceof Inet4Address) || addr.isLoopbackAddress()) continue;
                     String ip = addr.getHostAddress();
-                    if (ip != null && scoreLocalIp(name, ip) >= 80) {
+                    if (ip != null && scoreLocalIp(name, ip) >= 110) {
                         return true;
                     }
                 }
@@ -259,9 +353,14 @@ public class LocalRelayServerPlugin extends Plugin {
             File outFile = new File(getRelayCacheDir(), id + ".bin");
             try {
                 URL url = new URL(sourceUrl);
-                conn = (HttpURLConnection) url.openConnection();
-                conn.setConnectTimeout(10_000);
-                conn.setReadTimeout(30_000);
+                Network wifiNet = MainActivity.getBoundWifiNetwork();
+                conn = wifiNet != null
+                    ? (HttpURLConnection) wifiNet.openConnection(url)
+                    : (HttpURLConnection) url.openConnection();
+                conn.setConnectTimeout(12_000);
+                conn.setReadTimeout(45_000);
+                conn.setRequestProperty("Accept-Encoding", "identity");
+                conn.setRequestProperty("Connection", "close");
                 if (token != null && !token.isEmpty()) {
                     conn.setRequestProperty("Authorization", "Bearer " + token);
                 }
@@ -273,7 +372,7 @@ public class LocalRelayServerPlugin extends Plugin {
 
                 MessageDigest digest = MessageDigest.getInstance("SHA-256");
                 long total = 0;
-                byte[] buf = new byte[64 * 1024];
+                byte[] buf = new byte[STREAM_BUFFER_BYTES];
                 try (InputStream in = new BufferedInputStream(conn.getInputStream());
                      FileOutputStream fos = new FileOutputStream(outFile)) {
                     int n;
@@ -298,7 +397,7 @@ public class LocalRelayServerPlugin extends Plugin {
                     return;
                 }
 
-                RelayEntry entry = new RelayEntry(id, name, mimeType, actualSha, total, outFile);
+                RelayEntry entry = new RelayEntry(id, name, mimeType, actualSha, total, outFile, null);
                 files.put(id, entry);
 
                 JSObject res = new JSObject();
@@ -338,19 +437,150 @@ public class LocalRelayServerPlugin extends Plugin {
         return sanitizeName(result != null ? result : "fichier-android.bin");
     }
 
+    private long resolveUriSize(ContentResolver cr, Uri uri) {
+        if ("content".equals(uri.getScheme())) {
+            try (Cursor cursor = cr.query(uri, new String[]{OpenableColumns.SIZE}, null, null, null)) {
+                if (cursor != null && cursor.moveToFirst()) {
+                    int idx = cursor.getColumnIndex(OpenableColumns.SIZE);
+                    if (idx >= 0 && !cursor.isNull(idx)) {
+                        long reported = cursor.getLong(idx);
+                        if (reported >= 0) return reported;
+                    }
+                }
+            } catch (Exception ignored) {
+                // Try AssetFileDescriptor fallback
+            }
+        }
+        try (AssetFileDescriptor afd = cr.openAssetFileDescriptor(uri, "r")) {
+            if (afd != null && afd.getLength() >= 0) {
+                return afd.getLength();
+            }
+        } catch (Exception ignored) {
+            // Unknown length (virtual/stream provider)
+        }
+        return -1L;
+    }
+
+    private static String computeStreamSha256(InputStream in) throws Exception {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        byte[] buf = new byte[STREAM_BUFFER_BYTES];
+        int n;
+        while ((n = in.read(buf)) != -1) {
+            digest.update(buf, 0, n);
+        }
+        StringBuilder hex = new StringBuilder();
+        for (byte b : digest.digest()) {
+            hex.append(String.format("%02x", b));
+        }
+        return hex.toString();
+    }
+
+    @PluginMethod
+    public void stageFromUri(PluginCall call) {
+        String uriString = call.getString("uri", "");
+        String nameOverride = call.getString("name", "");
+        String mimeOverride = call.getString("mimeType", "");
+        String shaOverride = call.getString("sha256", "");
+
+        if (uriString == null || uriString.trim().isEmpty()) {
+            call.reject("URI locale manquante pour la mise en cache relais.");
+            return;
+        }
+
+        Executors.newSingleThreadExecutor().execute(() -> {
+            try {
+                Uri uri = Uri.parse(uriString.trim());
+                RelayEntry entry = stageSingleUriWithOverrides(
+                    uri,
+                    nameOverride,
+                    mimeOverride,
+                    shaOverride
+                );
+                JSObject res = new JSObject();
+                res.put("id", entry.id);
+                res.put("name", entry.name);
+                res.put("size", entry.size);
+                res.put("sha256", entry.sha256);
+                res.put("stagedCount", files.size());
+                call.resolve(res);
+            } catch (Exception ex) {
+                call.reject("Impossible de relayer le fichier depuis Téléchargements : " + ex.getMessage());
+            }
+        });
+    }
+
     private void stageSingleUri(Uri uri) throws Exception {
+        stageSingleUriWithOverrides(uri, null, null, null);
+    }
+
+    private RelayEntry stageSingleUriWithOverrides(
+        Uri uri,
+        String nameOverride,
+        String mimeOverride,
+        String shaOverride
+    ) throws Exception {
         ContentResolver cr = getContext().getContentResolver();
-        String name = resolveUriDisplayName(cr, uri);
-        String mimeType = cr.getType(uri);
+        try {
+            cr.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } catch (Exception ignored) {
+            // Session URI permission remains active for the lifetime of this activity
+        }
+
+        String name = (nameOverride != null && !nameOverride.trim().isEmpty())
+            ? sanitizeName(nameOverride)
+            : resolveUriDisplayName(cr, uri);
+        String mimeType = (mimeOverride != null && !mimeOverride.trim().isEmpty())
+            ? mimeOverride.trim()
+            : cr.getType(uri);
         if (mimeType == null || mimeType.trim().isEmpty()) {
             mimeType = "application/octet-stream";
         }
         String id = UUID.randomUUID().toString();
+        long knownSize = resolveUriSize(cr, uri);
+        String cleanShaOverride = (shaOverride != null && shaOverride.trim().length() == 64)
+            ? shaOverride.trim()
+            : "";
+
+        // Zero-copy path: serve any size (even 100 Go / 1 To+ on SD/OTG) directly via ContentResolver without duplicating cache storage
+        if (knownSize >= 0) {
+            try (ParcelFileDescriptor pfd = cr.openFileDescriptor(uri, "r")) {
+                if (pfd != null) {
+                    String initialSha = cleanShaOverride;
+                    if (initialSha.isEmpty() && knownSize <= SYNC_HASH_THRESHOLD_BYTES) {
+                        try (InputStream hashIn = cr.openInputStream(uri)) {
+                            if (hashIn != null) {
+                                initialSha = computeStreamSha256(hashIn);
+                            }
+                        }
+                    }
+
+                    RelayEntry entry = new RelayEntry(id, name, mimeType, initialSha, knownSize, null, uri);
+                    files.put(id, entry);
+
+                    if (initialSha.isEmpty() && knownSize > 0) {
+                        backgroundHasher.execute(() -> {
+                            try (InputStream hashIn = cr.openInputStream(uri)) {
+                                if (hashIn != null) {
+                                    entry.sha256 = computeStreamSha256(hashIn);
+                                }
+                            } catch (Exception ignored) {
+                                // Optional hash computation failed or entry removed
+                            }
+                        });
+                    }
+                    return entry;
+                }
+            } catch (Exception ignored) {
+                // Fall back to stream copy into relay cache below if FileDescriptor is unsupported
+            }
+        }
+
+        // Fallback copy path only for virtual/unseekable DocumentProviders without FileDescriptor or size
         File outFile = new File(getRelayCacheDir(), id + ".bin");
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             long total = 0;
-            byte[] buf = new byte[64 * 1024];
+            byte[] buf = new byte[STREAM_BUFFER_BYTES];
             try (InputStream in = cr.openInputStream(uri);
                  FileOutputStream fos = new FileOutputStream(outFile)) {
                 if (in == null) {
@@ -368,7 +598,17 @@ public class LocalRelayServerPlugin extends Plugin {
             for (byte b : digest.digest()) {
                 hex.append(String.format("%02x", b));
             }
-            files.put(id, new RelayEntry(id, name, mimeType, hex.toString(), total, outFile));
+            RelayEntry fallbackEntry = new RelayEntry(
+                id,
+                name,
+                mimeType,
+                cleanShaOverride.isEmpty() ? hex.toString() : cleanShaOverride,
+                total,
+                outFile,
+                null
+            );
+            files.put(id, fallbackEntry);
+            return fallbackEntry;
         } catch (Exception ex) {
             //noinspection ResultOfMethodCallIgnored
             outFile.delete();
@@ -427,7 +667,7 @@ public class LocalRelayServerPlugin extends Plugin {
         String id = call.getString("id", "");
         if (id != null && !id.isEmpty()) {
             RelayEntry removed = files.remove(id);
-            if (removed != null && removed.diskFile.exists()) {
+            if (removed != null && removed.diskFile != null && removed.diskFile.exists()) {
                 //noinspection ResultOfMethodCallIgnored
                 removed.diskFile.delete();
             }
@@ -445,9 +685,9 @@ public class LocalRelayServerPlugin extends Plugin {
 
         Executors.newSingleThreadExecutor().execute(() -> {
             try {
-                // Wait briefly (up to 4.0s) for Android LocalOnlyHotspot SoftAP interface to receive its IPv4 gateway address
-                long deadline = System.currentTimeMillis() + 4000L;
-                while (System.currentTimeMillis() < deadline && !hasSoftApGatewayIp()) {
+                // Wait briefly (up to 4.5s) for Android LocalOnlyHotspot SoftAP interface to receive its dynamic IPv4 address
+                long deadline = System.currentTimeMillis() + 4500L;
+                while (System.currentTimeMillis() < deadline && !hasPreferredHotspotOrLanIp(getContext())) {
                     try {
                         Thread.sleep(200L);
                     } catch (InterruptedException ie) {
@@ -458,16 +698,25 @@ public class LocalRelayServerPlugin extends Plugin {
 
                 ServerSocket ss = new ServerSocket();
                 ss.setReuseAddress(true);
-                ss.bind(new InetSocketAddress(InetAddress.getByName("0.0.0.0"), requestedPort), 50);
+                try {
+                    ss.bind(new InetSocketAddress(InetAddress.getByName("0.0.0.0"), requestedPort), 50);
+                } catch (BindException portBusy) {
+                    if (requestedPort == 0) throw portBusy;
+                    ss.close();
+                    ss = new ServerSocket();
+                    ss.setReuseAddress(true);
+                    ss.bind(new InetSocketAddress(InetAddress.getByName("0.0.0.0"), 0), 50);
+                }
                 serverSocket = ss;
                 activePort = ss.getLocalPort();
                 running = true;
                 serverExecutor = Executors.newCachedThreadPool();
 
+                final ServerSocket acceptedSocket = ss;
                 serverExecutor.execute(() -> {
-                    while (running && !ss.isClosed()) {
+                    while (running && !acceptedSocket.isClosed()) {
                         try {
-                            Socket client = ss.accept();
+                            Socket client = acceptedSocket.accept();
                             serverExecutor.execute(() -> handleClient(client));
                         } catch (IOException ignored) {
                             if (!running) break;
@@ -494,13 +743,17 @@ public class LocalRelayServerPlugin extends Plugin {
     }
 
     private JSObject buildStatusPayload() {
-        List<String> candidates = detectCandidateLocalIps();
-        String ip = candidates.get(0);
+        List<String> candidates = detectCandidateLocalIps(getContext());
+        String ip = candidates.isEmpty() ? "" : candidates.get(0);
+        boolean ipPending = ip.isEmpty();
+
         JSObject res = new JSObject();
         res.put("running", running);
         res.put("ip", ip);
         res.put("port", activePort);
-        res.put("url", "http://" + ip + ":" + activePort);
+        res.put("url", ipPending ? "" : ("http://" + ip + ":" + activePort));
+        res.put("ipPending", ipPending);
+
         JSArray candidateUrls = new JSArray();
         for (String candIp : candidates) {
             candidateUrls.put("http://" + candIp + ":" + activePort);
@@ -526,7 +779,7 @@ public class LocalRelayServerPlugin extends Plugin {
              BufferedReader reader = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
              OutputStream out = s.getOutputStream()) {
 
-            s.setSoTimeout(30_000);
+            s.setSoTimeout(60_000);
             String requestLine = reader.readLine();
             if (requestLine == null || requestLine.isEmpty()) return;
 
@@ -584,7 +837,10 @@ public class LocalRelayServerPlugin extends Plugin {
             if (path.startsWith("/download/")) {
                 String id = path.substring("/download/".length());
                 RelayEntry entry = files.get(id);
-                if (entry == null || !entry.diskFile.exists()) {
+                boolean missingDisk = entry == null
+                    || (entry.diskFile != null && !entry.diskFile.exists())
+                    || (entry.diskFile == null && entry.contentUri == null);
+                if (missingDisk) {
                     sendSimpleText(out, 404, "Not Found", "Fichier introuvable sur ce Hub Relais.");
                     return;
                 }
@@ -601,14 +857,16 @@ public class LocalRelayServerPlugin extends Plugin {
     private void sendLandingHtml(OutputStream out, boolean headOnly) throws IOException {
         StringBuilder rows = new StringBuilder();
         for (RelayEntry entry : files.values()) {
+            String sha = entry.sha256;
+            String metaSub = (sha != null && !sha.isEmpty())
+                ? formatBytes(entry.size) + " · SHA-256 : <code>" + escapeHtml(sha.substring(0, Math.min(12, sha.length()))) + "</code>"
+                : formatBytes(entry.size);
             rows.append("<div style='background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:14px;margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;'>")
                 .append("<div><div style='font-weight:700;font-size:15px;color:#0f172a;word-break:break-all;'>")
                 .append(escapeHtml(entry.name))
                 .append("</div><div style='font-size:12px;color:#64748b;margin-top:4px;'>")
-                .append(formatBytes(entry.size))
-                .append(" · SHA-256 : <code>")
-                .append(escapeHtml(entry.sha256.substring(0, Math.min(12, entry.sha256.length()))))
-                .append("</code></div></div>")
+                .append(metaSub)
+                .append("</div></div>")
                 .append("<a href='/download/")
                 .append(escapeHtml(entry.id))
                 .append("' style='background:#059669;color:#fff;text-decoration:none;padding:10px 16px;border-radius:8px;font-weight:700;font-size:13px;'>Télécharger</a>")
@@ -620,17 +878,37 @@ public class LocalRelayServerPlugin extends Plugin {
                 .append("</div>");
         }
 
+        String modeBadge = LocalOnlyHotspotPlugin.isHotspotRunning()
+            ? "ClassMesh P2P · Wi-Fi éphémère 100 % hors-ligne"
+            : "ClassMesh P2P · Partage local sur le Wi-Fi actuel";
+
         String html = "<!doctype html><html lang='fr'><head><meta charset='utf-8'/>"
             + "<meta name='viewport' content='width=device-width,initial-scale=1'/>"
             + "<title>ClassMesh P2P — Partage local Android</title></head>"
             + "<body style='margin:0;background:#f8fafc;font-family:system-ui,-apple-system,sans-serif;padding:20px;max-width:680px;margin-inline:auto;'>"
             + "<div style='margin-bottom:18px;display:flex;justify-content:space-between;align-items:flex-end;gap:12px;flex-wrap:wrap;'>"
-            + "<div><span style='background:#d1fae5;color:#065f46;font-size:12px;font-weight:700;padding:4px 10px;border-radius:6px;'>ClassMesh P2P · Wi-Fi éphémère 100 % hors-ligne</span>"
+            + "<div><span style='background:#d1fae5;color:#065f46;font-size:12px;font-weight:700;padding:4px 10px;border-radius:6px;'>" + modeBadge + "</span>"
             + "<h1 style='margin:10px 0 4px;font-size:22px;color:#0f172a;'>Fichiers partagés sur ce téléphone</h1>"
-            + "<p style='margin:0;font-size:13px;color:#475569;'>Téléchargement direct en 1 clic avec vérification SHA-256, sans internet.</p></div>"
+            + "<p style='margin:0;font-size:13px;color:#475569;'>Téléchargement direct en 1 clic sans limite de taille, sans internet.</p></div>"
             + "<button type='button' onclick='location.reload()' style='background:#2563eb;color:#fff;border:0;padding:10px 14px;border-radius:8px;font-weight:700;font-size:13px;cursor:pointer;'>Actualiser la liste</button>"
             + "</div>"
-            + rows
+            + "<div id='cm-relay-files'>" + rows + "</div>"
+            + "<script>(function(){"
+            + "var box=document.getElementById('cm-relay-files');if(!box)return;"
+            + "var lastSig='';"
+            + "function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;');}"
+            + "function fmt(b){b=Number(b)||0;if(b>=1099511627776)return (b/1099511627776).toFixed(2).replace('.',',')+' To';if(b>=1073741824)return (b/1073741824).toFixed(2).replace('.',',')+' Go';if(b>=1048576)return (b/1048576).toFixed(1).replace('.',',')+' Mo';return Math.max(1,Math.round(b/1024))+' Ko';}"
+            + "function sig(list){return list.map(function(f){return [f.id,f.name,f.size,f.sha256].join('|');}).join('\\n');}"
+            + "function render(list){"
+            + "if(!list.length){box.innerHTML=\"<div style='background:#fff;border:1px dashed #cbd5e1;border-radius:12px;padding:18px;text-align:center;color:#475569;font-size:13px;'>Aucun fichier n’a encore été sélectionné sur le téléphone Hôte.<br/>Dès qu’un fichier est ajouté sur le téléphone Hôte, il apparaît automatiquement ici.</div>\";return;}"
+            + "box.innerHTML=list.map(function(f){var sha=f.sha256?\" · SHA-256 : <code>\"+esc(f.sha256.slice(0,12))+\"</code>\":'';"
+            + "return \"<div style='background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:14px;margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;'>\"+"
+            + "\"<div><div style='font-weight:700;font-size:15px;color:#0f172a;word-break:break-all;'>\"+esc(f.name)+\"</div>\"+"
+            + "\"<div style='font-size:12px;color:#64748b;margin-top:4px;'>\"+fmt(f.size)+sha+\"</div></div>\"+"
+            + "\"<a href='/download/\"+encodeURIComponent(f.id)+\"' style='background:#059669;color:#fff;text-decoration:none;padding:10px 16px;border-radius:8px;font-weight:700;font-size:13px;'>Télécharger</a></div>\";}).join('');}"
+            + "function poll(){fetch('/api/relay/status',{cache:'no-store'}).then(function(r){return r.ok?r.json():null;}).then(function(d){if(!d||!Array.isArray(d.files))return;var s=sig(d.files);if(s!==lastSig){lastSig=s;render(d.files);}}).catch(function(){});}"
+            + "poll();setInterval(poll,3000);document.addEventListener('visibilitychange',function(){if(!document.hidden)poll();});"
+            + "})();</script>"
             + "</body></html>";
 
         byte[] body = html.getBytes(StandardCharsets.UTF_8);
@@ -645,6 +923,17 @@ public class LocalRelayServerPlugin extends Plugin {
             out.write(body);
         }
         out.flush();
+    }
+
+    private void copyRemainingStream(InputStream in, OutputStream out, long remaining) throws IOException {
+        byte[] buffer = new byte[STREAM_BUFFER_BYTES];
+        while (remaining > 0) {
+            int toRead = (int) Math.min(buffer.length, remaining);
+            int read = in.read(buffer, 0, toRead);
+            if (read == -1) break;
+            out.write(buffer, 0, read);
+            remaining -= read;
+        }
     }
 
     private void streamFileWithRange(OutputStream out, RelayEntry entry, String rangeHeader, boolean headOnly)
@@ -680,7 +969,9 @@ public class LocalRelayServerPlugin extends Plugin {
         hdr.append("Access-Control-Allow-Origin: *\r\n");
         hdr.append("Content-Type: ").append(entry.mimeType).append("\r\n");
         hdr.append("Content-Disposition: attachment; filename=\"").append(asciiFallback).append("\"; filename*=UTF-8''").append(utf8Name).append("\r\n");
-        hdr.append("X-SHA256: ").append(entry.sha256).append("\r\n");
+        if (entry.sha256 != null && !entry.sha256.isEmpty()) {
+            hdr.append("X-SHA256: ").append(entry.sha256).append("\r\n");
+        }
         hdr.append("Content-Length: ").append(contentLength).append("\r\n");
         if (isPartial) {
             hdr.append("Content-Range: bytes ").append(start).append("-").append(end).append("/").append(fileSize).append("\r\n");
@@ -690,16 +981,53 @@ public class LocalRelayServerPlugin extends Plugin {
         out.write(hdr.toString().getBytes(StandardCharsets.US_ASCII));
 
         if (!headOnly && contentLength > 0) {
-            try (RandomAccessFile raf = new RandomAccessFile(entry.diskFile, "r")) {
-                raf.seek(start);
-                byte[] buffer = new byte[64 * 1024];
-                long remaining = contentLength;
-                while (remaining > 0) {
-                    int toRead = (int) Math.min(buffer.length, remaining);
-                    int read = raf.read(buffer, 0, toRead);
-                    if (read == -1) break;
-                    out.write(buffer, 0, read);
-                    remaining -= read;
+            if (entry.diskFile != null) {
+                try (RandomAccessFile raf = new RandomAccessFile(entry.diskFile, "r")) {
+                    raf.seek(start);
+                    byte[] buffer = new byte[STREAM_BUFFER_BYTES];
+                    long remaining = contentLength;
+                    while (remaining > 0) {
+                        int toRead = (int) Math.min(buffer.length, remaining);
+                        int read = raf.read(buffer, 0, toRead);
+                        if (read == -1) break;
+                        out.write(buffer, 0, read);
+                        remaining -= read;
+                    }
+                }
+            } else if (entry.contentUri != null) {
+                ContentResolver cr = getContext().getContentResolver();
+                boolean streamedViaSeek = false;
+                try (ParcelFileDescriptor pfd = cr.openFileDescriptor(entry.contentUri, "r")) {
+                    if (pfd != null) {
+                        try (FileInputStream fis = new FileInputStream(pfd.getFileDescriptor())) {
+                            if (start > 0) {
+                                FileChannel ch = fis.getChannel();
+                                ch.position(start);
+                            }
+                            copyRemainingStream(fis, out, contentLength);
+                            streamedViaSeek = true;
+                        }
+                    }
+                } catch (IOException ignored) {
+                    // Fallback below if provider descriptor is non-seekable
+                }
+
+                if (!streamedViaSeek) {
+                    try (InputStream in = cr.openInputStream(entry.contentUri)) {
+                        if (in != null) {
+                            long toSkip = start;
+                            while (toSkip > 0) {
+                                long skipped = in.skip(toSkip);
+                                if (skipped <= 0) {
+                                    if (in.read() == -1) break;
+                                    toSkip -= 1;
+                                } else {
+                                    toSkip -= skipped;
+                                }
+                            }
+                            copyRemainingStream(in, out, contentLength);
+                        }
+                    }
                 }
             }
         }
@@ -732,7 +1060,7 @@ public class LocalRelayServerPlugin extends Plugin {
             serverExecutor = null;
         }
         for (RelayEntry entry : files.values()) {
-            if (entry.diskFile.exists()) {
+            if (entry.diskFile != null && entry.diskFile.exists()) {
                 //noinspection ResultOfMethodCallIgnored
                 entry.diskFile.delete();
             }
@@ -743,6 +1071,7 @@ public class LocalRelayServerPlugin extends Plugin {
     @Override
     protected void handleOnDestroy() {
         shutdownServerAndCleanCache();
+        backgroundHasher.shutdownNow();
         super.handleOnDestroy();
     }
 }

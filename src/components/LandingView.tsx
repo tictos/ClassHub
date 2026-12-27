@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowRight,
   Check,
@@ -23,8 +23,11 @@ import type { HubLockStatus, NetworkDiagnosticSummary, TargetOS } from '../types
 import { formatBytes } from '../utils/formatters.ts';
 import { getInitialNativeHubOriginInput } from '../utils/hubOrigin.ts';
 import {
+  DEFAULT_ANDROID_RELAY_PORT,
   collectSecondaryRelayUrls,
+  formatAndroidRelayUrlOrPending,
   getAndroidRelayServerStatus,
+  hasAndroidRelayStatusChanged,
   pickAndStageAndroidRelayFiles,
   removeAndroidRelayFile,
   startAndroidLocalHotspot,
@@ -83,6 +86,9 @@ export const LandingView: React.FC<LandingViewProps> = ({
   const [hubOriginBusy, setHubOriginBusy] = useState(false);
   const [showPinForm, setShowPinForm] = useState(Boolean(initialPin));
   const [localError, setLocalError] = useState<string | null>(null);
+  const [androidShareMode, setAndroidShareMode] = useState<'same_wifi' | 'ephemeral_wifi'>(
+    'same_wifi'
+  );
   const [androidHotspot, setAndroidHotspot] = useState<
     (LocalOnlyHotspotStatus & { wifiQrDataUrl: string | null }) | null
   >(null);
@@ -93,18 +99,32 @@ export const LandingView: React.FC<LandingViewProps> = ({
   const [relayStageBusy, setRelayStageBusy] = useState(false);
   const [androidHotspotError, setAndroidHotspotError] = useState<string | null>(null);
   const [copiedField, setCopiedField] = useState<'url' | 'pass' | null>(null);
-  const hotspotTimersRef = useRef<number[]>([]);
 
-  const clearHotspotTimers = () => {
-    hotspotTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
-    hotspotTimersRef.current = [];
-  };
+  const isAndroidShareActive = Boolean(androidRelay?.running || androidHotspot?.active);
 
   useEffect(() => {
+    if (!isNativeApp || !isAndroidShareActive) return;
+    const wifiCreds =
+      androidHotspot?.active && androidHotspot.ssid
+        ? {
+            ssid: androidHotspot.ssid,
+            password: androidHotspot.password,
+          }
+        : undefined;
+    const intervalId = window.setInterval(() => {
+      void getAndroidRelayServerStatus(wifiCreds)
+        .then((fresh) => {
+          if (!fresh?.running) return;
+          setAndroidRelay((prev) =>
+            hasAndroidRelayStatusChanged(prev, fresh) ? fresh : prev
+          );
+        })
+        .catch(() => undefined);
+    }, 1500);
     return () => {
-      clearHotspotTimers();
+      window.clearInterval(intervalId);
     };
-  }, []);
+  }, [isNativeApp, isAndroidShareActive, androidHotspot?.active, androidHotspot?.ssid, androidHotspot?.password]);
 
   useEffect(() => {
     setHubOriginInput(getInitialNativeHubOriginInput(nativeHubOrigin));
@@ -148,14 +168,13 @@ export const LandingView: React.FC<LandingViewProps> = ({
   const handleToggleAndroidHotspot = async () => {
     setAndroidHotspotBusy(true);
     setAndroidHotspotError(null);
-    clearHotspotTimers();
     try {
-      if (androidHotspot?.active) {
+      if (isAndroidShareActive) {
         await stopAndroidRelayServer().catch(() => undefined);
-        await stopAndroidLocalHotspot();
+        await stopAndroidLocalHotspot().catch(() => undefined);
         setAndroidHotspot(null);
         setAndroidRelay(null);
-      } else {
+      } else if (androidShareMode === 'ephemeral_wifi') {
         const hotspotRes = await startAndroidLocalHotspot();
         setAndroidHotspot(hotspotRes);
         if (hotspotRes.active) {
@@ -163,29 +182,21 @@ export const LandingView: React.FC<LandingViewProps> = ({
             ssid: hotspotRes.ssid,
             password: hotspotRes.password,
           };
-          const relayRes = await startAndroidRelayServer(8088, wifiCreds);
+          const relayRes = await startAndroidRelayServer(DEFAULT_ANDROID_RELAY_PORT, wifiCreds);
           setAndroidRelay(relayRes);
-
-          // Re-check SoftAP interface IP slightly later in case Android DHCP completes asynchronously
-          [1200, 2800].forEach((delayMs) => {
-            const timerId = window.setTimeout(() => {
-              void getAndroidRelayServerStatus(wifiCreds)
-                .then((fresh) => {
-                  if (fresh?.running) {
-                    setAndroidRelay(fresh);
-                  }
-                })
-                .catch(() => undefined);
-            }, delayMs);
-            hotspotTimersRef.current.push(timerId);
-          });
         }
+      } else {
+        // Default: start local share server directly on current Wi-Fi without creating a separate AP
+        await stopAndroidLocalHotspot().catch(() => undefined);
+        setAndroidHotspot(null);
+        const relayRes = await startAndroidRelayServer(DEFAULT_ANDROID_RELAY_PORT);
+        setAndroidRelay(relayRes);
       }
     } catch (err) {
       setAndroidHotspotError(
         err instanceof Error
           ? err.message
-          : 'Impossible d’activer le Wi-Fi éphémère Android.'
+          : 'Impossible de démarrer le partage local Android.'
       );
     } finally {
       setAndroidHotspotBusy(false);
@@ -193,14 +204,18 @@ export const LandingView: React.FC<LandingViewProps> = ({
   };
 
   const handlePickAndStageFiles = async () => {
-    if (!androidHotspot?.active) return;
+    if (!isAndroidShareActive) return;
     setRelayStageBusy(true);
     setAndroidHotspotError(null);
     try {
-      const nextRelay = await pickAndStageAndroidRelayFiles({
-        ssid: androidHotspot.ssid,
-        password: androidHotspot.password,
-      });
+      const wifiCreds =
+        androidHotspot?.active && androidHotspot.ssid
+          ? {
+              ssid: androidHotspot.ssid,
+              password: androidHotspot.password,
+            }
+          : undefined;
+      const nextRelay = await pickAndStageAndroidRelayFiles(wifiCreds);
       setAndroidRelay(nextRelay);
     } catch (err) {
       setAndroidHotspotError(
@@ -214,13 +229,17 @@ export const LandingView: React.FC<LandingViewProps> = ({
   };
 
   const handleRemoveRelayFile = async (fileId: string) => {
-    if (!androidHotspot?.active) return;
+    if (!isAndroidShareActive) return;
     setAndroidHotspotError(null);
     try {
-      const nextRelay = await removeAndroidRelayFile(fileId, {
-        ssid: androidHotspot.ssid,
-        password: androidHotspot.password,
-      });
+      const wifiCreds =
+        androidHotspot?.active && androidHotspot.ssid
+          ? {
+              ssid: androidHotspot.ssid,
+              password: androidHotspot.password,
+            }
+          : undefined;
+      const nextRelay = await removeAndroidRelayFile(fileId, wifiCreds);
       setAndroidRelay(nextRelay);
     } catch (err) {
       setAndroidHotspotError(
@@ -248,39 +267,60 @@ export const LandingView: React.FC<LandingViewProps> = ({
   return (
     <main className="mx-auto max-w-7xl px-4 sm:px-6 py-6 sm:py-10 lg:py-12">
       {/* Primary 2-Column Split */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-stretch">
-        {/* Left Column: Value Prop + Host Launch */}
-        <section className="lg:col-span-7 min-w-0 flex flex-col rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-8 lg:p-10">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 lg:gap-6 items-stretch">
+        {/* Left Column: Blue-tinted Value Prop + Host Launch */}
+        <section className="lg:col-span-7 min-w-0 flex flex-col justify-between rounded-2xl border cm-card-blue p-6 sm:p-8 lg:p-10">
           <div>
-            <p className="text-xs sm:text-sm font-semibold text-blue-700 dark:text-blue-400">
-              Réseau local hors-ligne
-            </p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-blue-700 dark:text-[#6ea8ff]">
+                <Wifi className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                Réseau local hors-ligne
+              </span>
+              {diagnostic && (
+                <span className="font-mono text-xs sm:text-sm font-semibold text-emerald-700 dark:text-[#34d399] tabular-nums break-all">
+                  {diagnostic.primaryIp}:{diagnostic.port}
+                </span>
+              )}
+            </div>
 
-            <h1 className="mt-2.5 text-2xl sm:text-4xl lg:text-[2.6rem] font-extrabold tracking-tight text-slate-950 dark:text-white leading-[1.12]">
+            <h1 className="mt-5 text-3xl sm:text-4xl lg:text-[2.75rem] font-extrabold tracking-tight text-slate-950 dark:text-white leading-[1.12]">
               Partagez cours et logiciels en classe sans internet.
             </h1>
 
-            <p className="mt-4 max-w-xl text-sm sm:text-base leading-relaxed text-slate-600 dark:text-slate-300">
+            <p className="mt-4 max-w-xl text-sm sm:text-base leading-relaxed text-slate-600 dark:text-[#b6c6e3]">
               Lancez le Hub sur ce poste pour diffuser uniquement les fichiers sélectionnés, sans jamais exposer le reste de votre appareil.
             </p>
 
-            {/* Clean inline LAN summary (unboxed) */}
+            {/* Inset emerald-bordered LAN diagnostic strip */}
             {diagnostic && (
-              <div className="mt-6 pt-4 border-t border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs sm:text-sm text-slate-600 dark:text-slate-400">
-                <Wifi
-                  className={`w-4 h-4 shrink-0 ${
-                    diagnostic.p2pReinforced
-                      ? 'text-amber-600 dark:text-amber-400'
-                      : 'text-emerald-600 dark:text-emerald-400'
+              <div
+                className={`mt-6 rounded-xl border px-4 py-3 flex items-center justify-between gap-3 text-xs sm:text-sm ${
+                  diagnostic.p2pReinforced
+                    ? 'border-amber-300 dark:border-[#c27803]/75 bg-amber-50/70 dark:bg-[#231708]/75'
+                    : 'border-emerald-300 dark:border-[#178a62]/75 bg-emerald-50/70 dark:bg-[#06241b]/80'
+                }`}
+              >
+                <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                  <Wifi
+                    className={`w-4 h-4 shrink-0 ${
+                      diagnostic.p2pReinforced
+                        ? 'text-amber-600 dark:text-amber-400'
+                        : 'text-emerald-600 dark:text-[#34d399]'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span className="font-medium text-slate-900 dark:text-[#d8f3e9] truncate">
+                    {diagnostic.headline}
+                  </span>
+                </div>
+                <span
+                  className={`font-semibold text-xs shrink-0 ${
+                    diagnostic.hasReachableLan
+                      ? 'text-emerald-700 dark:text-[#34d399]'
+                      : 'text-amber-700 dark:text-amber-300'
                   }`}
-                  aria-hidden="true"
-                />
-                <span className="font-medium text-slate-900 dark:text-slate-200">
-                  {diagnostic.headline}
-                </span>
-                <span aria-hidden="true">·</span>
-                <span className="font-mono text-xs tabular-nums break-all">
-                  {diagnostic.primaryIp}:{diagnostic.port}
+                >
+                  {diagnostic.hasReachableLan ? 'Actif' : 'Local'}
                 </span>
               </div>
             )}
@@ -288,7 +328,7 @@ export const LandingView: React.FC<LandingViewProps> = ({
 
           {/* Native Android Hub IP Connector OR PC Host Launch Form */}
           {isNativeApp ? (
-            <div className="mt-6 pt-6 border-t border-slate-200 dark:border-slate-800 space-y-5">
+            <div className="mt-6 pt-6 border-t border-slate-200 dark:border-[#1e335c] space-y-5">
               <form
                 onSubmit={async (e) => {
                   e.preventDefault();
@@ -306,7 +346,7 @@ export const LandingView: React.FC<LandingViewProps> = ({
                   <div className="flex-1">
                     <label
                       htmlFor="native-hub-ip-input"
-                      className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5"
+                      className="block text-xs font-semibold text-slate-700 dark:text-[#cbd7ee] mb-1.5"
                     >
                       Rejoindre un Hub PC ou Relais existant
                     </label>
@@ -315,36 +355,38 @@ export const LandingView: React.FC<LandingViewProps> = ({
                       type="text"
                       value={hubOriginInput}
                       onChange={(e) => setHubOriginInput(e.target.value)}
-                      placeholder="Ex. 192.168.43.1:8088"
-                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 text-sm font-mono text-slate-950 dark:text-white placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                      placeholder="Ex. 192.168.x.x:33455"
+                      className="w-full rounded-xl border cm-inset px-3.5 py-2.5 text-sm font-mono text-slate-950 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/25"
                     />
                   </div>
                   <button
                     type="submit"
                     disabled={hubOriginBusy || !hubOriginInput.trim()}
-                    className="inline-flex items-center justify-center gap-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 px-5 py-2.5 text-sm font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[44px] w-full sm:w-auto"
+                    className="inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-60 px-5 py-2.5 text-sm font-bold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[44px] w-full sm:w-auto"
                   >
                     <Wifi className="w-4 h-4" aria-hidden="true" />
                     {hubOriginBusy ? 'Connexion…' : 'Connecter au Hub'}
                   </button>
                 </div>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
+                <p className="text-xs text-slate-500 dark:text-[#8fa3c7]">
                   {nativeHubOrigin
                     ? `Hub cible : ${nativeHubOrigin}`
                     : 'Saisissez l’adresse d’un autre appareil ou créez votre propre Wi-Fi éphémère ci-dessous.'}
                 </p>
               </form>
 
-              {/* Native Android Ephemeral Hotspot + Embedded HTTP File Share */}
-              <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
+              {/* Native Android Local File Share (Same Wi-Fi by default + Optional Ephemeral Hotspot) */}
+              <div className="pt-4 border-t border-slate-200 dark:border-[#1e335c] space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                    <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-[#34d399]">
                       <ShieldCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                      <span>Wi-Fi éphémère & partage direct</span>
+                      <span>Partage direct depuis ce téléphone</span>
                     </div>
-                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                      Crée un réseau temporaire sur ce téléphone et démarre le lien de téléchargement pour le 2ᵉ appareil.
+                    <p className="mt-0.5 text-xs text-slate-500 dark:text-[#8fa3c7]">
+                      {androidShareMode === 'same_wifi'
+                        ? 'Diffuse vos fichiers directement sur votre Wi-Fi actuel sans faire changer de réseau.'
+                        : 'Crée un Wi-Fi éphémère temporaire lorsque aucun Wi-Fi commun n’est disponible.'}
                     </p>
                   </div>
                   <button
@@ -352,69 +394,106 @@ export const LandingView: React.FC<LandingViewProps> = ({
                     data-testid="android-hotspot-toggle-btn"
                     onClick={() => void handleToggleAndroidHotspot()}
                     disabled={androidHotspotBusy}
-                    className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60 w-full sm:w-auto min-h-[40px] ${
-                      androidHotspot?.active
-                        ? 'bg-red-600 hover:bg-red-700 text-white'
-                        : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                    className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60 w-full sm:w-auto min-h-[40px] ${
+                      isAndroidShareActive
+                        ? 'bg-red-600 hover:bg-red-500 text-white'
+                        : 'bg-[#2fb37c] hover:bg-[#3cc98f] text-[#031812]'
                     }`}
                   >
                     <Wifi className="w-3.5 h-3.5" aria-hidden="true" />
                     {androidHotspotBusy
                       ? 'Démarrage…'
-                      : androidHotspot?.active
+                      : isAndroidShareActive
                         ? 'Arrêter le partage'
-                        : 'Créer un Wi-Fi éphémère'}
+                        : androidShareMode === 'same_wifi'
+                          ? 'Partager sur ce Wi-Fi'
+                          : 'Créer un Wi-Fi éphémère'}
                   </button>
                 </div>
 
-                {androidHotspot?.active && androidHotspot.ssid && (
+                {!isAndroidShareActive && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setAndroidShareMode('same_wifi')}
+                      className={`text-left rounded-xl border px-3.5 py-2.5 text-xs transition-colors cursor-pointer ${
+                        androidShareMode === 'same_wifi'
+                          ? 'border-emerald-500 dark:border-[#1f9d6d] bg-emerald-50/70 dark:bg-[#072a20] text-slate-950 dark:text-white'
+                          : 'cm-inset text-slate-600 dark:text-[#9cb0d4] hover:border-slate-400 dark:hover:border-[#345184]'
+                      }`}
+                    >
+                      <div className="font-bold">Même Wi-Fi (recommandé)</div>
+                      <div className="text-[11px] opacity-85">Aucun changement de réseau requis</div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAndroidShareMode('ephemeral_wifi')}
+                      className={`text-left rounded-xl border px-3.5 py-2.5 text-xs transition-colors cursor-pointer ${
+                        androidShareMode === 'ephemeral_wifi'
+                          ? 'border-blue-500 dark:border-[#356ce0] bg-blue-50/70 dark:bg-[#0e2350] text-slate-950 dark:text-white'
+                          : 'cm-inset text-slate-600 dark:text-[#9cb0d4] hover:border-slate-400 dark:hover:border-[#345184]'
+                      }`}
+                    >
+                      <div className="font-bold">Wi-Fi éphémère (Mode Xender)</div>
+                      <div className="text-[11px] opacity-85">Point d’accès temporaire dédié</div>
+                    </button>
+                  </div>
+                )}
+
+                {isAndroidShareActive && (
                   <div
                     data-testid="android-landing-hotspot-card"
-                    className="rounded-xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50/50 dark:bg-emerald-950/20 p-4 space-y-4"
+                    className="rounded-2xl border cm-card-emerald p-4 space-y-4"
                   >
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                      {/* Step 1: Wi-Fi Credentials */}
-                      <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 flex items-start gap-3">
-                        {androidHotspot.wifiQrDataUrl && (
-                          <img
-                            src={androidHotspot.wifiQrDataUrl}
-                            alt={`QR Code Wi-Fi éphémère ${androidHotspot.ssid}`}
-                            className="w-16 h-16 sm:w-20 sm:h-20 rounded-lg border border-slate-200 bg-white p-1 shrink-0"
-                          />
-                        )}
-                        <div className="min-w-0 flex-1 text-xs space-y-1.5">
-                          <div className="font-semibold text-emerald-700 dark:text-emerald-400">
-                            1. Wi-Fi à rejoindre
-                          </div>
-                          <div className="font-bold text-slate-950 dark:text-white break-all">
-                            {androidHotspot.ssid}
-                          </div>
-                          {androidHotspot.password && (
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="font-mono text-slate-700 dark:text-slate-300 break-all">
-                                {androidHotspot.password}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void handleCopyText(androidHotspot.password || '', 'pass')
-                                }
-                                className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-1.5 py-0.5 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                              >
-                                {copiedField === 'pass' ? (
-                                  <Check className="w-3 h-3 text-emerald-600" aria-hidden="true" />
-                                ) : (
-                                  <Copy className="w-3 h-3" aria-hidden="true" />
-                                )}
-                                {copiedField === 'pass' ? 'Copié' : 'Copier'}
-                              </button>
-                            </div>
+                    <div
+                      className={`grid grid-cols-1 ${
+                        androidHotspot?.active && androidHotspot.ssid ? 'sm:grid-cols-2' : ''
+                      } gap-4`}
+                    >
+                      {/* Step 1: Wi-Fi Credentials (only in ephemeral hotspot mode) */}
+                      {androidHotspot?.active && androidHotspot.ssid && (
+                        <div className="rounded-xl border cm-inset p-3 flex items-start gap-3">
+                          {androidHotspot.wifiQrDataUrl && (
+                            <img
+                              src={androidHotspot.wifiQrDataUrl}
+                              alt={`QR Code Wi-Fi éphémère ${androidHotspot.ssid}`}
+                              className="w-16 h-16 sm:w-20 sm:h-20 rounded-lg border border-slate-200 bg-white p-1 shrink-0"
+                            />
                           )}
+                          <div className="min-w-0 flex-1 text-xs space-y-1.5">
+                            <div className="font-semibold text-emerald-700 dark:text-[#34d399]">
+                              1. Wi-Fi à rejoindre
+                            </div>
+                            <div className="font-bold text-slate-950 dark:text-white break-all">
+                              {androidHotspot.ssid}
+                            </div>
+                            {androidHotspot.password && (
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-mono text-slate-700 dark:text-[#d8f3e9] break-all">
+                                  {androidHotspot.password}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleCopyText(androidHotspot.password || '', 'pass')
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-[#2a4a40] px-1.5 py-0.5 text-[11px] font-medium text-slate-600 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#10382d] cursor-pointer"
+                                >
+                                  {copiedField === 'pass' ? (
+                                    <Check className="w-3 h-3 text-emerald-500" aria-hidden="true" />
+                                  ) : (
+                                    <Copy className="w-3 h-3" aria-hidden="true" />
+                                  )}
+                                  {copiedField === 'pass' ? 'Copié' : 'Copier'}
+                                </button>
+                              </div>
+                            )}
+                          </div>
                         </div>
-                      </div>
+                      )}
 
-                      {/* Step 2: Real HTTP Relay Link */}
-                      <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 flex items-start gap-3">
+                      {/* Real HTTP Relay Link */}
+                      <div className="rounded-xl border cm-inset p-3 flex items-start gap-3">
                         {androidRelay?.urlQrDataUrl && (
                           <img
                             src={androidRelay.urlQrDataUrl}
@@ -423,24 +502,28 @@ export const LandingView: React.FC<LandingViewProps> = ({
                           />
                         )}
                         <div className="min-w-0 flex-1 text-xs space-y-1.5">
-                          <div className="inline-flex items-center gap-1 font-semibold text-blue-700 dark:text-blue-400">
+                          <div className="inline-flex items-center gap-1 font-semibold text-blue-700 dark:text-[#6ea8ff]">
                             <Link2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                            <span>2. Lien sur le 2ᵉ téléphone</span>
+                            <span>
+                              {androidHotspot?.active && androidHotspot.ssid
+                                ? '2. Lien sur le 2ᵉ téléphone'
+                                : 'Lien sur le 2ᵉ appareil (même Wi-Fi)'}
+                            </span>
                           </div>
                           <div
                             data-testid="android-relay-url"
-                            className="text-[11px] sm:text-xs font-mono font-bold text-slate-950 dark:text-white break-words"
+                            className="text-[11px] sm:text-xs font-mono font-bold text-slate-950 dark:text-[#34d399] break-words"
                           >
-                            {androidRelay?.url || 'Détection de l’adresse locale…'}
+                            {formatAndroidRelayUrlOrPending(androidRelay)}
                           </div>
                           {androidRelay?.url && (
                             <button
                               type="button"
                               onClick={() => void handleCopyText(androidRelay.url, 'url')}
-                              className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-[#2c4575] px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#132955] cursor-pointer"
                             >
                               {copiedField === 'url' ? (
-                                <Check className="w-3 h-3 text-emerald-600" aria-hidden="true" />
+                                <Check className="w-3 h-3 text-emerald-500" aria-hidden="true" />
                               ) : (
                                 <Copy className="w-3 h-3" aria-hidden="true" />
                               )}
@@ -451,7 +534,7 @@ export const LandingView: React.FC<LandingViewProps> = ({
                             androidRelay?.url,
                             androidRelay?.candidateUrls
                           ).length > 0 && (
-                            <div className="text-[11px] text-slate-500 dark:text-slate-400 break-all">
+                            <div className="text-[11px] text-slate-500 dark:text-[#8fa3c7] break-all">
                               Alternative :{' '}
                               <span className="font-mono">
                                 {collectSecondaryRelayUrls(
@@ -465,12 +548,14 @@ export const LandingView: React.FC<LandingViewProps> = ({
                       </div>
                     </div>
 
-                    <p className="text-[11px] leading-relaxed text-slate-600 dark:text-slate-300">
-                      Sur le 2ᵉ téléphone, acceptez « Rester connecté » si Android signale l’absence d’internet, puis ouvrez ce lien dans Chrome ou scannez le QR depuis ClassMesh P2P.
+                    <p className="text-[11px] leading-relaxed text-slate-600 dark:text-[#b6dfd0]">
+                      {androidHotspot?.active && androidHotspot.ssid
+                        ? 'Sur le 2ᵉ téléphone, acceptez « Rester connecté » si Android signale l’absence d’internet, puis ouvrez ce lien dans Chrome ou scannez le QR depuis ClassMesh.'
+                        : 'Sur le 2ᵉ appareil déjà sur le même Wi-Fi, scannez ce QR Code ou ouvrez le lien ci-dessus directement sans changer de réseau.'}
                     </p>
 
                     {/* Step 3: Stage Local Files from this Phone */}
-                    <div className="pt-3 border-t border-emerald-200/80 dark:border-emerald-900/70 space-y-2.5">
+                    <div className="pt-3 border-t border-emerald-200/80 dark:border-[#176148] space-y-2.5">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="text-xs font-semibold text-slate-900 dark:text-white">
                           3. Fichiers partagés ({androidRelay?.filesCount ?? 0})
@@ -480,7 +565,7 @@ export const LandingView: React.FC<LandingViewProps> = ({
                           data-testid="android-pick-files-btn"
                           onClick={() => void handlePickAndStageFiles()}
                           disabled={relayStageBusy}
-                          className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-slate-950 dark:bg-white text-white dark:text-slate-950 hover:bg-slate-800 dark:hover:bg-slate-200 disabled:opacity-60 px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer"
+                          className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#e88c0d] hover:bg-[#f59e0b] text-[#140b02] disabled:opacity-60 px-3.5 py-2 text-xs font-bold transition-colors cursor-pointer"
                         >
                           <Plus className="w-3.5 h-3.5" aria-hidden="true" />
                           {relayStageBusy ? 'Préparation…' : 'Choisir des fichiers à partager'}
@@ -492,13 +577,13 @@ export const LandingView: React.FC<LandingViewProps> = ({
                           {androidRelay.files.map((file) => (
                             <li
                               key={file.id}
-                              className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-2 text-xs"
+                              className="flex items-center justify-between gap-2 rounded-xl border cm-inset px-3 py-2 text-xs"
                             >
                               <div className="min-w-0 flex-1">
                                 <div className="font-semibold text-slate-950 dark:text-white truncate">
                                   {file.name}
                                 </div>
-                                <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                                <div className="text-[11px] text-slate-500 dark:text-[#8fa3c7] tabular-nums">
                                   {formatBytes(file.size)}
                                 </div>
                               </div>
@@ -506,7 +591,7 @@ export const LandingView: React.FC<LandingViewProps> = ({
                                 type="button"
                                 onClick={() => void handleRemoveRelayFile(file.id)}
                                 aria-label={`Retirer ${file.name}`}
-                                className="inline-flex items-center justify-center rounded-md p-1.5 text-slate-500 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors cursor-pointer"
+                                className="inline-flex items-center justify-center rounded-lg border border-transparent hover:border-red-500/40 p-1.5 text-slate-500 dark:text-slate-300 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors cursor-pointer"
                               >
                                 <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
                               </button>
@@ -514,7 +599,7 @@ export const LandingView: React.FC<LandingViewProps> = ({
                           ))}
                         </ul>
                       ) : (
-                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                        <p className="text-xs text-slate-500 dark:text-[#96b8ab]">
                           Ajoutez des fichiers depuis ce téléphone pour que le 2ᵉ appareil puisse les télécharger directement.
                         </p>
                       )}
@@ -525,7 +610,7 @@ export const LandingView: React.FC<LandingViewProps> = ({
                 {androidHotspotError && (
                   <div
                     role="alert"
-                    className="rounded-lg border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/40 px-3 py-2 text-xs text-red-800 dark:text-red-200"
+                    className="rounded-xl border border-red-300 dark:border-red-800/80 bg-red-50 dark:bg-red-950/45 px-3 py-2 text-xs text-red-800 dark:text-red-200"
                   >
                     {androidHotspotError}
                   </div>
@@ -535,13 +620,13 @@ export const LandingView: React.FC<LandingViewProps> = ({
           ) : (
             <form
               onSubmit={handleHostClick}
-              className="mt-6 pt-6 border-t border-slate-200 dark:border-slate-800"
+              className="mt-8 pt-6 border-t border-slate-200/80 dark:border-[#24417f]/70"
             >
               {hubLock.hostActive ? (
                 <div
                   data-testid="host-lock-notice"
                   role="status"
-                  className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 p-4 space-y-2"
+                  className="rounded-xl border border-amber-300 dark:border-[#c27803]/75 bg-amber-50 dark:bg-[#231708]/85 p-4 space-y-2"
                 >
                   <div className="flex items-center gap-2 text-sm font-bold text-amber-950 dark:text-amber-200">
                     <Lock className="w-4 h-4 shrink-0" aria-hidden="true" />
@@ -557,7 +642,7 @@ export const LandingView: React.FC<LandingViewProps> = ({
                   <button
                     type="button"
                     disabled
-                    className="mt-1 inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 px-4 py-2 text-xs font-semibold text-slate-500 dark:text-slate-400 cursor-not-allowed"
+                    className="mt-1 inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800/80 px-4 py-2 text-xs font-semibold text-slate-500 dark:text-slate-400 cursor-not-allowed"
                   >
                     <Lock className="w-3.5 h-3.5" aria-hidden="true" />
                     Héberger le Hub (PC) — Occupé
@@ -568,7 +653,7 @@ export const LandingView: React.FC<LandingViewProps> = ({
                   <div className="flex-1">
                     <label
                       htmlFor="hub-name-input"
-                      className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5"
+                      className="block text-xs font-semibold text-slate-700 dark:text-[#d7e3f7] mb-1.5"
                     >
                       Nom de la salle / du Hub
                     </label>
@@ -579,14 +664,14 @@ export const LandingView: React.FC<LandingViewProps> = ({
                       onChange={(e) => setHubName(e.target.value)}
                       maxLength={48}
                       placeholder="Ex. Salle Info 204"
-                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 text-sm text-slate-950 dark:text-white placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                      className="w-full rounded-lg border cm-inset px-3.5 py-2.5 text-sm text-slate-950 dark:text-white placeholder:text-slate-400 dark:placeholder:text-[#7c90b0] focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/25"
                     />
                   </div>
 
                   <button
                     type="submit"
                     disabled={isBusy}
-                    className="inline-flex items-center justify-center gap-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 px-6 py-2.5 text-sm font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[44px] w-full sm:w-auto"
+                    className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#2563eb] hover:bg-[#3b82f6] disabled:opacity-60 px-6 py-2.5 text-sm font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[44px] w-full sm:w-auto"
                   >
                     <Laptop className="w-4 h-4" aria-hidden="true" />
                     Héberger le Hub (PC)
@@ -598,10 +683,10 @@ export const LandingView: React.FC<LandingViewProps> = ({
           )}
         </section>
 
-        {/* Right Column: Join Hub */}
+        {/* Right Column: Emerald-tinted Join Hub */}
         <section
           aria-labelledby="join-session-heading"
-          className="lg:col-span-5 min-w-0 flex flex-col justify-between rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-8"
+          className="lg:col-span-5 min-w-0 flex flex-col justify-between rounded-2xl border cm-card-emerald p-6 sm:p-8"
         >
           <div>
             <div className="flex items-center justify-between gap-2">
@@ -611,18 +696,18 @@ export const LandingView: React.FC<LandingViewProps> = ({
               >
                 Rejoindre la classe
               </h2>
-              <Smartphone className="w-5 h-5 text-slate-400 shrink-0" aria-hidden="true" />
+              <Smartphone className="w-5 h-5 text-emerald-600 dark:text-[#34d399] shrink-0" aria-hidden="true" />
             </div>
 
             {onOpenSmartScanner && (
-              <div className="mt-4">
+              <div className="mt-5">
                 <button
                   type="button"
                   data-testid="open-smart-scanner-btn"
                   onClick={onOpenSmartScanner}
-                  className="w-full inline-flex items-center justify-center gap-2 rounded-xl border border-blue-200 dark:border-blue-800 bg-blue-50/70 dark:bg-blue-950/40 hover:bg-blue-100 dark:hover:bg-blue-950/70 px-4 py-3 text-sm font-semibold text-blue-800 dark:text-blue-200 transition-colors cursor-pointer min-h-[44px]"
+                  className="w-full inline-flex items-center justify-center gap-2 rounded-xl border border-blue-200 dark:border-[#2d5cc9]/85 bg-blue-50/70 dark:bg-[#0f2454]/85 hover:bg-blue-100 dark:hover:bg-[#163477] px-4 py-3 text-sm font-semibold text-blue-900 dark:text-[#e6efff] transition-colors cursor-pointer min-h-[44px]"
                 >
-                  <QrCode className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <QrCode className="w-4 h-4 text-blue-600 dark:text-[#7db2ff] shrink-0" aria-hidden="true" />
                   Scanner un QR Code ou ouvrir un lien
                 </button>
               </div>
@@ -632,14 +717,14 @@ export const LandingView: React.FC<LandingViewProps> = ({
               <form
                 onSubmit={handleOpenJoinSubmit}
                 data-testid="open-access-card"
-                className="mt-5 pt-5 border-t border-slate-200 dark:border-slate-800 space-y-3"
+                className="mt-5 pt-5 border-t border-emerald-200/70 dark:border-[#1a5f49]/70 space-y-3"
               >
                 <div className="flex items-center justify-between gap-2 text-xs">
-                  <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-700 dark:text-emerald-400">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-700 dark:text-[#34d399]">
                     <Radio className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                     Accès direct ouvert
                   </span>
-                  <span className="text-slate-500 dark:text-slate-400 tabular-nums">
+                  <span className="text-slate-500 dark:text-[#98c8b6] tabular-nums">
                     {hubLock.filesCount} fichier(s)
                   </span>
                 </div>
@@ -652,13 +737,13 @@ export const LandingView: React.FC<LandingViewProps> = ({
                   onChange={(e) => setGuestName(e.target.value)}
                   maxLength={48}
                   placeholder="Votre prénom (facultatif)"
-                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 text-sm text-slate-950 dark:text-white placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
+                  className="w-full rounded-lg border cm-inset px-3.5 py-2.5 text-sm text-slate-950 dark:text-white placeholder:text-slate-400 dark:placeholder:text-[#7c90b0] focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/25"
                 />
 
                 <button
                   type="submit"
                   disabled={isBusy}
-                  className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 px-5 py-3 text-sm font-semibold text-white transition-colors cursor-pointer min-h-[44px]"
+                  className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#2fb37c] hover:bg-[#3cc98f] disabled:opacity-60 px-5 py-3 text-sm font-bold text-[#031812] transition-colors cursor-pointer min-h-[44px]"
                 >
                   <FolderDown className="w-4 h-4" aria-hidden="true" />
                   Accéder aux fichiers
@@ -668,12 +753,12 @@ export const LandingView: React.FC<LandingViewProps> = ({
             )}
 
             {canJoinOpenDirectly ? (
-              <div className="mt-4 pt-4 border-t border-slate-200 dark:border-slate-800">
+              <div className="mt-4 pt-4 border-t border-emerald-200/70 dark:border-[#1a5f49]/70">
                 <button
                   type="button"
                   onClick={() => setShowPinForm((prev) => !prev)}
                   aria-expanded={showPinForm}
-                  className="w-full flex items-center justify-between text-xs font-semibold text-slate-600 dark:text-slate-400 hover:text-slate-950 dark:hover:text-white cursor-pointer py-1"
+                  className="w-full flex items-center justify-between text-xs font-semibold text-slate-600 dark:text-[#a6d6c3] hover:text-slate-950 dark:hover:text-white cursor-pointer py-1"
                 >
                   <span>Connexion avec un code PIN (Professeur ou Élève)</span>
                   {showPinForm ? (
@@ -684,8 +769,8 @@ export const LandingView: React.FC<LandingViewProps> = ({
                 </button>
               </div>
             ) : (
-              <p className="mt-3 text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-                Entrez le code PIN affiché par l’Hôte.
+              <p className="mt-3 text-xs sm:text-sm text-slate-600 dark:text-[#b2cfc3]">
+                Ou entrez le code PIN affiché par l’Hôte.
               </p>
             )}
 
@@ -694,13 +779,13 @@ export const LandingView: React.FC<LandingViewProps> = ({
                 <div>
                   <label
                     htmlFor="join-pin-input"
-                    className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5"
+                    className="block text-xs font-semibold text-slate-700 dark:text-[#d7ebe2] mb-1.5"
                   >
                     Code PIN
                   </label>
                   <div className="relative">
                     <KeyRound
-                      className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                      className="w-4 h-4 text-slate-400 dark:text-[#7c90b0] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
                       aria-hidden="true"
                     />
                     <input
@@ -711,7 +796,7 @@ export const LandingView: React.FC<LandingViewProps> = ({
                       value={pin}
                       onChange={(e) => setPin(e.target.value.replace(/[^\d\s]/g, '').slice(0, 8))}
                       placeholder="Ex. 482910"
-                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-10 pr-4 py-2.5 text-base font-mono font-bold tracking-[0.12em] sm:tracking-[0.2em] text-slate-950 dark:text-white placeholder:tracking-normal placeholder:font-sans placeholder:font-normal placeholder:text-sm placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20 tabular-nums"
+                      className="w-full rounded-lg border cm-inset pl-10 pr-4 py-2.5 text-base font-mono font-bold tracking-[0.12em] sm:tracking-[0.2em] text-slate-950 dark:text-white placeholder:tracking-normal placeholder:font-sans placeholder:font-normal placeholder:text-sm placeholder:text-slate-400 dark:placeholder:text-[#7c90b0] focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/25 tabular-nums"
                     />
                   </div>
                 </div>
@@ -719,7 +804,7 @@ export const LandingView: React.FC<LandingViewProps> = ({
                 <div>
                   <label
                     htmlFor="join-name-input"
-                    className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5"
+                    className="block text-xs font-semibold text-slate-700 dark:text-[#d7ebe2] mb-1.5"
                   >
                     Votre prénom / nom
                   </label>
@@ -730,19 +815,19 @@ export const LandingView: React.FC<LandingViewProps> = ({
                     onChange={(e) => setDisplayName(e.target.value)}
                     maxLength={48}
                     placeholder="Ex. Camille L. ou Prof. Bernard"
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 text-sm text-slate-950 dark:text-white placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                    className="w-full rounded-lg border cm-inset px-3.5 py-2.5 text-sm text-slate-950 dark:text-white placeholder:text-slate-400 dark:placeholder:text-[#7c90b0] focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/25"
                   />
                 </div>
 
-                <div className="text-xs text-slate-500 dark:text-slate-400">
+                <div className="text-xs text-slate-600 dark:text-[#b2cfc3]">
                   Appareil détecté :{' '}
-                  <strong className="text-slate-800 dark:text-slate-200">{getOSLabel(clientOs)}</strong>
+                  <strong className="text-slate-900 dark:text-white">{getOSLabel(clientOs)}</strong>
                 </div>
 
                 <button
                   type="submit"
                   disabled={isBusy}
-                  className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-slate-950 dark:bg-white hover:bg-slate-800 dark:hover:bg-slate-200 disabled:opacity-60 px-5 py-3 text-sm font-semibold text-white dark:text-slate-950 transition-colors cursor-pointer min-h-[44px]"
+                  className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#2fb37c] hover:bg-[#3cc98f] disabled:opacity-60 px-5 py-3 text-sm font-bold text-[#031812] transition-colors cursor-pointer min-h-[44px]"
                 >
                   Rejoindre avec le PIN
                   <ArrowRight className="w-4 h-4" aria-hidden="true" />
@@ -753,57 +838,57 @@ export const LandingView: React.FC<LandingViewProps> = ({
             {displayedError && (
               <div
                 role="alert"
-                className="mt-4 rounded-lg border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/50 px-3.5 py-2.5 text-xs font-medium text-red-800 dark:text-red-200"
+                className="mt-4 rounded-lg border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/60 px-3.5 py-2.5 text-xs font-medium text-red-800 dark:text-red-200"
               >
                 {displayedError}
               </div>
             )}
           </div>
 
-          <div className="mt-6 pt-4 border-t border-slate-200 dark:border-slate-800 flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-            <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" aria-hidden="true" />
+          <div className="mt-6 pt-4 border-t border-emerald-200/70 dark:border-[#1a5f49]/70 flex items-center gap-2 text-xs text-slate-600 dark:text-[#b2cfc3]">
+            <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-[#34d399] shrink-0" aria-hidden="true" />
             <span>Aucun compte requis · Fichiers supprimés à la fermeture.</span>
           </div>
         </section>
       </div>
 
-      {/* Concise 3-Step Strip */}
+      {/* 3 Separate Role-Colored Step Cards */}
       <section
         aria-label="Fonctionnement des 3 rôles"
-        className="mt-8 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-slate-200 dark:divide-slate-800"
+        className="mt-6 grid grid-cols-1 md:grid-cols-3 gap-4 sm:gap-5"
       >
-        <div className="p-5 sm:p-6">
-          <div className="text-xs font-semibold text-blue-700 dark:text-blue-400 font-mono">
-            01. Hôte
+        <div className="rounded-2xl border cm-card-blue p-5 sm:p-6">
+          <div className="text-xs font-semibold text-blue-700 dark:text-[#6ea8ff] font-mono">
+            01 · Hôte
           </div>
-          <h3 className="mt-1.5 text-sm sm:text-base font-bold text-slate-950 dark:text-white">
+          <h3 className="mt-2 text-sm sm:text-base font-bold text-slate-950 dark:text-white">
             Démarre le Hub local
           </h3>
-          <p className="mt-1 text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+          <p className="mt-1.5 text-xs sm:text-sm text-slate-600 dark:text-[#b6c6e3] leading-relaxed">
             Partage le réseau de la salle et affiche le QR Code d’accès.
           </p>
         </div>
 
-        <div className="p-5 sm:p-6">
-          <div className="text-xs font-semibold text-amber-700 dark:text-amber-400 font-mono">
-            02. Professeur
+        <div className="rounded-2xl border cm-card-amber p-5 sm:p-6">
+          <div className="text-xs font-semibold text-amber-700 dark:text-[#fbbf24] font-mono">
+            02 · Professeur
           </div>
-          <h3 className="mt-1.5 text-sm sm:text-base font-bold text-slate-950 dark:text-white">
+          <h3 className="mt-2 text-sm sm:text-base font-bold text-slate-950 dark:text-white">
             Dépose les ressources
           </h3>
-          <p className="mt-1 text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-            Publie cours, logiciels et dossiers, puis collecte les devoirs.
+          <p className="mt-1.5 text-xs sm:text-sm text-slate-600 dark:text-[#e3c9a6] leading-relaxed">
+            Publie cours, logiciels et dossiers complets pour toute la classe.
           </p>
         </div>
 
-        <div className="p-5 sm:p-6">
-          <div className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 font-mono">
-            03. Étudiants
+        <div className="rounded-2xl border cm-card-emerald p-5 sm:p-6">
+          <div className="text-xs font-semibold text-emerald-700 dark:text-[#34d399] font-mono">
+            03 · Étudiants
           </div>
-          <h3 className="mt-1.5 text-sm sm:text-base font-bold text-slate-950 dark:text-white">
+          <h3 className="mt-2 text-sm sm:text-base font-bold text-slate-950 dark:text-white">
             Téléchargent rapidement
           </h3>
-          <p className="mt-1 text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+          <p className="mt-1.5 text-xs sm:text-sm text-slate-600 dark:text-[#b2d8c9] leading-relaxed">
             Récupèrent les fichiers adaptés à leur appareil et s’entraident en classe.
           </p>
         </div>
@@ -812,13 +897,13 @@ export const LandingView: React.FC<LandingViewProps> = ({
       {onOpenDownloads && (
         <section
           aria-label="Téléchargements hors-ligne"
-          className="mt-6 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:px-6 sm:py-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+          className="mt-6 rounded-2xl border cm-card-slate p-4 sm:px-6 sm:py-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
         >
           <div className="space-y-1 min-w-0">
             <h2 className="text-sm sm:text-base font-bold text-slate-950 dark:text-white">
-              Installer ClassMesh P2P sur votre appareil
+              Installer ClassMesh sur votre appareil
             </h2>
-            <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400">
+            <p className="text-xs sm:text-sm text-slate-600 dark:text-[#9cb1d1]">
               {dynamicDownload?.deviceSummary ??
                 'Applications Windows (Setup .exe avec icône Bureau) et Android disponibles.'}
             </p>
@@ -827,7 +912,7 @@ export const LandingView: React.FC<LandingViewProps> = ({
             type="button"
             data-testid="landing-download-btn"
             onClick={onOpenDownloads}
-            className="inline-flex items-center justify-center gap-2 rounded-lg bg-blue-600 hover:bg-blue-700 px-4 py-2.5 text-xs sm:text-sm font-semibold text-white transition-colors whitespace-normal sm:whitespace-nowrap text-center shrink-0 cursor-pointer min-h-[44px] w-full sm:w-auto"
+            className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#2563eb] hover:bg-[#3b82f6] px-4 py-2.5 text-xs sm:text-sm font-semibold text-white transition-colors whitespace-normal sm:whitespace-nowrap text-center shrink-0 cursor-pointer min-h-[44px] w-full sm:w-auto"
           >
             <Download className="w-4 h-4 shrink-0" aria-hidden="true" />
             <span>{dynamicDownload?.primaryLabel ?? 'Télécharger l’application'}</span>

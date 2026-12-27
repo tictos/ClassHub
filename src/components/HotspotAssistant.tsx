@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { CheckCircle2, Router, ShieldCheck, Wifi } from 'lucide-react';
 import type { NetworkDiagnosticSummary } from '../types/mesh.ts';
 
-type GuidePlatform = 'ephemeral' | 'windows' | 'linux' | 'router';
+type GuidePlatform = 'ephemeral' | 'windows' | 'macos' | 'linux' | 'router';
 
 interface HotspotAssistantProps {
   diagnostic: NetworkDiagnosticSummary | null;
@@ -63,6 +63,31 @@ const GUIDE_DATA: Record<
       },
     ],
   },
+  macos: {
+    label: 'macOS (M1–M5)',
+    subtitle: 'MacBook Air/Pro Apple Silicon · Contournement du partage Wi-Fi restreint sur macOS 15/26',
+    capacity: '8–30+ appareils',
+    steps: [
+      {
+        title: 'Option la plus fiable : Hotspot téléphone',
+        detail:
+          'macOS interdit le partage Wi-Fi sans source câble/USB active. Activez le partage de connexion d’un téléphone (données mobiles coupées = 100 % hors-ligne) et connectez-y le MacBook Pro M5 + les élèves.',
+        tip: 'Détecté automatiquement (172.20.10.x iPhone / 192.168.x.x Android).',
+      },
+      {
+        title: 'Partage Internet macOS (via câble)',
+        detail:
+          'Branchez un câble Ethernet/USB-C ou un téléphone en partage USB, puis activez Réglages Système → Général → Partage → Partage Internet → Wi-Fi.',
+        tip: 'ClassMesh bascule automatiquement sur bridge100 / bridge101 (192.168.2.1).',
+      },
+      {
+        title: 'Autoriser Réseau local & Coupe-feu',
+        detail:
+          'Sur macOS Sequoia 15 / Tahoe 26 (M4/M5), activez Réglages Système → Confidentialité et sécurité → Réseau local → ClassMesh P2P, et autorisez les connexions entrantes si le Coupe-feu est actif.',
+        tip: 'Sans cette permission, macOS bloque silencieusement le port 3000 en LAN.',
+      },
+    ],
+  },
   linux: {
     label: 'Linux',
     subtitle: 'Point d’accès temporaire NetworkManager (10.42.0.1)',
@@ -111,17 +136,16 @@ const GUIDE_DATA: Record<
 };
 
 export const HotspotAssistant: React.FC<HotspotAssistantProps> = ({ diagnostic }) => {
-  const defaultTab: GuidePlatform = 'ephemeral';
+  const defaultTab: GuidePlatform = diagnostic?.platform === 'darwin' ? 'macos' : 'ephemeral';
   const [selected, setSelected] = useState<GuidePlatform>(defaultTab);
   const current = GUIDE_DATA[selected];
-  void diagnostic;
 
   return (
     <section
       aria-labelledby="hotspot-assistant-heading"
-      className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6"
+      className="rounded-2xl border cm-card-blue p-5 sm:p-6"
     >
-      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 pb-5 border-b border-slate-200 dark:border-slate-800">
+      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 pb-5 border-b border-slate-200 dark:border-[#203864]">
         <div>
           <h2
             id="hotspot-assistant-heading"
@@ -129,7 +153,7 @@ export const HotspotAssistant: React.FC<HotspotAssistantProps> = ({ diagnostic }
           >
             Guide réseau hors-ligne
           </h2>
-          <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+          <p className="mt-0.5 text-xs text-slate-500 dark:text-[#9cb0d4]">
             Configurez un Wi-Fi local sans accès internet.
           </p>
         </div>
@@ -137,7 +161,7 @@ export const HotspotAssistant: React.FC<HotspotAssistantProps> = ({ diagnostic }
         <div
           role="tablist"
           aria-label="Choisir le matériel réseau"
-          className="flex flex-wrap items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800"
+          className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-[#091224] border border-slate-200 dark:border-[#1e335c]"
         >
           {(Object.keys(GUIDE_DATA) as GuidePlatform[]).map((key) => {
             const active = selected === key;
@@ -148,10 +172,10 @@ export const HotspotAssistant: React.FC<HotspotAssistantProps> = ({ diagnostic }
                 role="tab"
                 aria-selected={active}
                 onClick={() => setSelected(key)}
-                className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   active
-                    ? 'bg-white dark:bg-slate-800 text-slate-950 dark:text-white shadow-xs'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-950 dark:hover:text-white'
+                    ? 'bg-white dark:bg-[#1a3466] text-slate-950 dark:text-white shadow-xs'
+                    : 'text-slate-600 dark:text-[#9cb0d4] hover:text-slate-950 dark:hover:text-white'
                 }`}
               >
                 {GUIDE_DATA[key].label}
@@ -162,41 +186,41 @@ export const HotspotAssistant: React.FC<HotspotAssistantProps> = ({ diagnostic }
       </div>
 
       {/* Platform Summary Line */}
-      <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300">
+      <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-[#b6c6e3]">
         <div className="flex items-center gap-2">
           {selected === 'ephemeral' ? (
-            <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" aria-hidden="true" />
+            <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-[#34d399] shrink-0" aria-hidden="true" />
           ) : selected === 'router' ? (
-            <Router className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" aria-hidden="true" />
+            <Router className="w-4 h-4 text-blue-600 dark:text-[#6ea8ff] shrink-0" aria-hidden="true" />
           ) : (
-            <Wifi className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" aria-hidden="true" />
+            <Wifi className="w-4 h-4 text-blue-600 dark:text-[#6ea8ff] shrink-0" aria-hidden="true" />
           )}
           <span>{current.subtitle}</span>
         </div>
-        <span className="font-mono font-semibold text-slate-500 dark:text-slate-400 tabular-nums">
+        <span className="font-mono font-semibold text-emerald-700 dark:text-[#34d399] tabular-nums">
           {current.capacity}
         </span>
       </div>
 
       {/* 3 Numbered Steps */}
-      <ol className="mt-5 grid grid-cols-1 md:grid-cols-3 gap-5 md:divide-x md:divide-slate-200 dark:md:divide-slate-800">
+      <ol className="mt-5 grid grid-cols-1 md:grid-cols-3 gap-5 md:divide-x md:divide-slate-200 dark:md:divide-[#203864]">
         {current.steps.map((step, index) => (
           <li
             key={step.title}
             className={`flex flex-col ${index > 0 ? 'md:pl-5' : ''}`}
           >
-            <div className="text-xs font-bold text-blue-600 dark:text-blue-400 font-mono">
+            <div className="text-xs font-bold text-blue-600 dark:text-[#6ea8ff] font-mono">
               0{index + 1}
             </div>
             <h3 className="mt-1.5 text-sm font-bold text-slate-950 dark:text-white">
               {step.title}
             </h3>
-            <p className="mt-1.5 text-xs leading-relaxed text-slate-600 dark:text-slate-300 flex-1">
+            <p className="mt-1.5 text-xs leading-relaxed text-slate-600 dark:text-[#b6c6e3] flex-1">
               {step.detail}
             </p>
             {step.tip && (
-              <p className="mt-2.5 text-xs text-slate-500 dark:text-slate-400 flex items-start gap-1.5">
-                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
+              <p className="mt-2.5 text-xs text-slate-500 dark:text-[#96b8ab] flex items-start gap-1.5">
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-[#34d399] shrink-0 mt-0.5" aria-hidden="true" />
                 <span>{step.tip}</span>
               </p>
             )}

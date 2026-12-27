@@ -2,8 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { io, type Socket } from 'socket.io-client';
 import type {
   ClientArch,
-  DropboxState,
-  HomeworkSubmission,
   HotspotShareState,
   HubLockStatus,
   NetworkDiagnosticSummary,
@@ -31,11 +29,21 @@ import {
   setSavedHubOrigin,
 } from './utils/hubOrigin.ts';
 import { detectAppInstalledAsync, isAppInstalledSync } from './utils/appRuntime.ts';
-import { HybridTransferEngine } from './utils/hybridTransferEngine.ts';
-import { buildRelayHubName } from './utils/cascadeRelay.ts';
 import {
+  computeCatalogPollIntervalMs,
+  hasFileCatalogChanged,
+} from './utils/catalogSync.ts';
+import { HybridTransferEngine } from './utils/hybridTransferEngine.ts';
+import {
+  buildRelayHubName,
+  requiresHotspotCreationForRelay,
+  type RelayNetworkMode,
+} from './utils/cascadeRelay.ts';
+import {
+  DEFAULT_ANDROID_RELAY_PORT,
   getAndroidRelayServerStatus,
   stageAndroidRelayFile,
+  stageAndroidRelayUri,
   startAndroidLocalHotspot,
   startAndroidRelayServer,
   stopAndroidLocalHotspot,
@@ -71,16 +79,9 @@ const EMPTY_TELEMETRY: SwarmTelemetry = {
   bytesSharedByPeers: 0,
   bandwidthSavedPercent: 0,
   diskUsedBytes: 0,
-  diskLimitBytes: 50 * 1024 * 1024 * 1024,
+  diskLimitBytes: 0,
   peers: [],
   activeLinks: [],
-};
-
-const EMPTY_DROPBOX: DropboxState = {
-  isOpen: false,
-  title: 'TP — Compte-rendu Réseaux Locaux',
-  instructions: 'Déposez votre fichier avant la fin de la séance.',
-  submissionsCount: 0,
 };
 
 const EMPTY_HUB_LOCK: HubLockStatus = {
@@ -98,6 +99,32 @@ const HOST_NAV: TopBarNavItem[] = [
   { id: 'hotspot', label: 'Assistant Hotspot' },
 ];
 
+const DEVICE_ID_STORAGE_KEY = 'classmesh-device-id';
+let memoryFallbackDeviceId = '';
+
+function getOrCreateClientDeviceId(): string {
+  try {
+    const existing = window.localStorage.getItem(DEVICE_ID_STORAGE_KEY);
+    if (existing && /^[a-zA-Z0-9_-]{6,64}$/.test(existing)) {
+      return existing;
+    }
+    const bytes = new Uint8Array(8);
+    if (window.crypto?.getRandomValues) {
+      window.crypto.getRandomValues(bytes);
+    } else {
+      for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    }
+    const generated = `dev_${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')}`;
+    window.localStorage.setItem(DEVICE_ID_STORAGE_KEY, generated);
+    return generated;
+  } catch {
+    if (!memoryFallbackDeviceId) {
+      memoryFallbackDeviceId = `dev_${Math.random().toString(36).slice(2, 12)}`;
+    }
+    return memoryFallbackDeviceId;
+  }
+}
+
 export default function App() {
   const { theme, toggleTheme } = useTheme();
   const clientOs = useMemo(() => detectClientOS(), []);
@@ -112,8 +139,6 @@ export default function App() {
   const [hotspot, setHotspot] = useState<HotspotShareState | null>(null);
   const [hubLock, setHubLock] = useState<HubLockStatus>(EMPTY_HUB_LOCK);
   const [files, setFiles] = useState<SharedFileMeta[]>([]);
-  const [dropbox, setDropbox] = useState<DropboxState>(EMPTY_DROPBOX);
-  const [submissions, setSubmissions] = useState<HomeworkSubmission[]>([]);
   const [telemetry, setTelemetry] = useState<SwarmTelemetry>(EMPTY_TELEMETRY);
   const [transfers, setTransfers] = useState<Record<string, TransferProgressState>>({});
 
@@ -121,6 +146,7 @@ export default function App() {
   const [isBusy, setIsBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [socketConnected, setSocketConnected] = useState(false);
+  const [isRefreshingFiles, setIsRefreshingFiles] = useState(false);
   const [forceHttpFallback, setForceHttpFallback] = useState(false);
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
   const [downloadsOpen, setDownloadsOpen] = useState(false);
@@ -187,6 +213,8 @@ export default function App() {
 
   const socketRef = useRef<Socket | null>(null);
   const engineRef = useRef<HybridTransferEngine | null>(null);
+  const refreshFilesInFlightRef = useRef(false);
+  const activeSessionTokenRef = useRef<string | null>(null);
 
   const urlParams = useMemo(() => {
     if (typeof window === 'undefined') return new URLSearchParams();
@@ -263,6 +291,7 @@ export default function App() {
           body: JSON.stringify({
             displayName: hubName,
             os: clientOs,
+            deviceId: getOrCreateClientDeviceId(),
             originHint: window.location.origin,
           }),
         });
@@ -279,7 +308,6 @@ export default function App() {
         if (data.diagnostic) setDiagnostic(data.diagnostic);
         if (data.hotspot) setHotspot(data.hotspot as HotspotShareState);
         if (Array.isArray(data.files)) setFiles(data.files);
-        if (data.dropbox) setDropbox(data.dropbox);
         if (data.telemetry) setTelemetry(data.telemetry);
         setHostTab('overview');
       } catch {
@@ -302,6 +330,7 @@ export default function App() {
           body: JSON.stringify({
             displayName,
             os: clientOs,
+            deviceId: getOrCreateClientDeviceId(),
           }),
         });
         const data = await res.json();
@@ -312,7 +341,6 @@ export default function App() {
         setSession(data.session as SessionInfo);
         if (data.diagnostic) setDiagnostic(data.diagnostic);
         if (Array.isArray(data.files)) setFiles(data.files);
-        if (data.dropbox) setDropbox(data.dropbox);
         if (data.telemetry) setTelemetry(data.telemetry);
       } catch {
         setAuthError('Connexion au Hub local impossible.');
@@ -351,6 +379,7 @@ export default function App() {
             pin,
             displayName,
             os: clientOs,
+            deviceId: getOrCreateClientDeviceId(),
           }),
         });
         const data = await res.json();
@@ -361,8 +390,6 @@ export default function App() {
         setSession(data.session as SessionInfo);
         if (data.diagnostic) setDiagnostic(data.diagnostic);
         if (Array.isArray(data.files)) setFiles(data.files);
-        if (data.dropbox) setDropbox(data.dropbox);
-        if (Array.isArray(data.submissions)) setSubmissions(data.submissions);
         if (data.telemetry) setTelemetry(data.telemetry);
       } catch {
         setAuthError('Connexion au Hub local impossible.');
@@ -391,16 +418,60 @@ export default function App() {
       setSession(data.session as SessionInfo);
       if (data.diagnostic) setDiagnostic(data.diagnostic);
       if (Array.isArray(data.files)) setFiles(data.files);
-      if (data.dropbox) setDropbox(data.dropbox);
-      if (Array.isArray(data.submissions)) setSubmissions(data.submissions);
       if (data.telemetry) setTelemetry(data.telemetry);
     },
     [session]
   );
 
   // Establish Socket.io signaling + HybridTransferEngine when authenticated
+  // CRITICAL: Depend strictly on token/peerId/nativeHubOrigin — never on the full `session` object — so QR/PIN/network updates
+  // never tear down the active socket or start the 15s Host auto-release timer.
+  const sessionToken = session?.token ?? null;
+  const sessionPeerId = session?.peerId ?? null;
+
   useEffect(() => {
-    if (!session) {
+    activeSessionTokenRef.current = sessionToken;
+  }, [sessionToken]);
+
+  const refreshFiles = useCallback(
+    async (options?: { manual?: boolean; tokenOverride?: string }) => {
+      const token = options?.tokenOverride ?? activeSessionTokenRef.current;
+      if (!token) return;
+      if (refreshFilesInFlightRef.current && !options?.manual) return;
+
+      refreshFilesInFlightRef.current = true;
+      if (options?.manual) setIsRefreshingFiles(true);
+      try {
+        const res = await fetch(hubUrl('/api/files'), {
+          method: 'GET',
+          cache: 'no-store',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Cache-Control': 'no-cache',
+            Pragma: 'no-cache',
+          },
+        });
+        if (!res.ok) return;
+        const data = (await res.json().catch(() => null)) as { files?: SharedFileMeta[] } | null;
+        if (
+          activeSessionTokenRef.current === token &&
+          Array.isArray(data?.files)
+        ) {
+          const nextFiles = data.files;
+          setFiles((prev) => (hasFileCatalogChanged(prev, nextFiles) ? nextFiles : prev));
+        }
+      } catch {
+        // Silent background retry; next Socket.IO event or poll interval will re-attempt
+      } finally {
+        refreshFilesInFlightRef.current = false;
+        if (options?.manual) setIsRefreshingFiles(false);
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (!sessionToken || !sessionPeerId) {
       engineRef.current?.destroy();
       engineRef.current = null;
       socketRef.current?.disconnect();
@@ -409,20 +480,25 @@ export default function App() {
       return;
     }
 
-    const socket = io(getHubSocketOrigin(), {
+    const socketOrigin = isNativeApp && nativeHubOrigin ? nativeHubOrigin : getHubSocketOrigin();
+    const socket = io(socketOrigin, {
       auth: {
-        token: session.token,
+        token: sessionToken,
         webrtcCapable: webrtcSupported && !forceHttpFallback,
       },
+      transports: ['websocket', 'polling'],
+      timeout: 10_000,
       reconnection: true,
-      reconnectionDelay: 1000,
+      reconnectionAttempts: Infinity,
+      reconnectionDelay: 800,
+      reconnectionDelayMax: 4000,
     });
     socketRef.current = socket;
 
     const engine = new HybridTransferEngine({
       socket,
-      token: session.token,
-      localPeerId: session.peerId,
+      token: sessionToken,
+      localPeerId: sessionPeerId,
       onProgress: (fileId, progressState) => {
         setTransfers((prev) => ({
           ...prev,
@@ -433,19 +509,32 @@ export default function App() {
     engine.setForceHttpFallback(forceHttpFallback);
     engineRef.current = engine;
 
-    socket.on('connect', () => setSocketConnected(true));
+    const syncNow = () => {
+      void refreshFiles({ tokenOverride: sessionToken });
+      if (!socket.connected) {
+        socket.connect();
+      } else {
+        socket.emit('peer:heartbeat');
+        socket.emit('swarm:sync');
+      }
+    };
+
+    socket.on('connect', () => {
+      setSocketConnected(true);
+      socket.emit('peer:heartbeat');
+      socket.emit('swarm:sync');
+      void refreshFiles({ tokenOverride: sessionToken });
+    });
     socket.on('disconnect', () => setSocketConnected(false));
+    socket.on('connect_error', () => {
+      setSocketConnected(false);
+      void refreshFiles({ tokenOverride: sessionToken });
+    });
 
     socket.on('catalog:updated', (nextFiles: SharedFileMeta[]) => {
-      if (Array.isArray(nextFiles)) setFiles(nextFiles);
-    });
-
-    socket.on('dropbox:updated', (nextDropbox: DropboxState) => {
-      if (nextDropbox) setDropbox(nextDropbox);
-    });
-
-    socket.on('submissions:updated', (nextSubs: HomeworkSubmission[]) => {
-      if (Array.isArray(nextSubs)) setSubmissions(nextSubs);
+      if (Array.isArray(nextFiles)) {
+        setFiles((prev) => (hasFileCatalogChanged(prev, nextFiles) ? nextFiles : prev));
+      }
     });
 
     socket.on('swarm:telemetry', (nextTelemetry: SwarmTelemetry) => {
@@ -466,7 +555,6 @@ export default function App() {
       setSession(null);
       setFiles([]);
       setTransfers({});
-      setSubmissions([]);
       setHubLock(EMPTY_HUB_LOCK);
       setSessionNotice(
         payload?.reason || 'La session du Hub a été fermée par l’Hôte. Vous pouvez maintenant héberger un nouveau Hub.'
@@ -474,26 +562,44 @@ export default function App() {
       setTimeout(() => setSessionNotice(null), 8000);
     });
 
-    // Reconnect & wake peer immediately when a phone screen unlocks / returns to foreground
+    // Reconnect & fetch latest catalog immediately when a phone unlocks / returns to foreground / regains Wi-Fi
     const handleVisibilityWake = () => {
       if (document.visibilityState === 'visible') {
-        if (!socket.connected) {
-          socket.connect();
-        } else {
-          socket.emit('peer:heartbeat');
-        }
+        syncNow();
       }
     };
+    const handleNetworkOnline = () => syncNow();
+    const handleWindowFocus = () => syncNow();
+    const handlePageShow = () => syncNow();
+
     document.addEventListener('visibilitychange', handleVisibilityWake);
+    window.addEventListener('online', handleNetworkOnline);
+    window.addEventListener('focus', handleWindowFocus);
+    window.addEventListener('pageshow', handlePageShow);
 
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityWake);
+      window.removeEventListener('online', handleNetworkOnline);
+      window.removeEventListener('focus', handleWindowFocus);
+      window.removeEventListener('pageshow', handlePageShow);
       engine.destroy();
       socket.disconnect();
       if (engineRef.current === engine) engineRef.current = null;
       if (socketRef.current === socket) socketRef.current = null;
     };
-  }, [session, webrtcSupported]);
+  }, [sessionToken, sessionPeerId, webrtcSupported, isNativeApp, nativeHubOrigin, refreshFiles]);
+
+  // Guaranteed HTTP catalog sync fallback so mobile apps & flaky Wi-Fi sessions
+  // always receive newly published/deleted resources without disconnecting.
+  useEffect(() => {
+    if (!sessionToken) return;
+    const intervalMs = computeCatalogPollIntervalMs({ socketConnected, isNativeApp });
+    const intervalId = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void refreshFiles({ tokenOverride: sessionToken });
+    }, intervalMs);
+    return () => window.clearInterval(intervalId);
+  }, [sessionToken, socketConnected, isNativeApp, refreshFiles]);
 
   useEffect(() => {
     engineRef.current?.setForceHttpFallback(forceHttpFallback);
@@ -531,7 +637,6 @@ export default function App() {
     setHotspot(null);
     setFiles([]);
     setTransfers({});
-    setSubmissions([]);
     setAuthError(null);
     setSessionNotice(
       currentSession?.role === 'host'
@@ -695,7 +800,7 @@ export default function App() {
   }, [session]);
 
   const handleGenerateWifiQr = async (ssid: string, password: string) => {
-    if (!session) return;
+    if (!session) throw new Error('Session Hôte inactive.');
     const res = await fetch(hubUrl('/api/host/hotspot/wifi-qr'), {
       method: 'POST',
       headers: {
@@ -704,8 +809,14 @@ export default function App() {
       },
       body: JSON.stringify({ ssid, password, originHint: window.location.origin }),
     });
-    if (!res.ok) return;
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(
+        typeof data?.error === 'string'
+          ? data.error
+          : `Impossible de générer le QR Code Wi-Fi (HTTP ${res.status}).`
+      );
+    }
     if (data.hotspot) setHotspot(data.hotspot as HotspotShareState);
     if (data.joinUrl) setJoinUrl(data.joinUrl);
     if (data.qrDataUrl) {
@@ -747,9 +858,7 @@ export default function App() {
     if (res.ok) {
       const data = await res.json();
       setFiles(data.files ?? []);
-      if (data.dropbox) setDropbox(data.dropbox);
       if (data.telemetry) setTelemetry(data.telemetry);
-      setSubmissions([]);
       setTransfers({});
     }
   };
@@ -771,46 +880,10 @@ export default function App() {
     }
   };
 
-  const handleUpdateDropbox = async (
-    patch: Partial<Pick<DropboxState, 'isOpen' | 'title' | 'instructions'>>
-  ) => {
-    if (!session) return;
-    const res = await fetch(hubUrl('/api/dropbox/config'), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${session.token}`,
-      },
-      body: JSON.stringify(patch),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      if (data.dropbox) setDropbox(data.dropbox);
-    }
-  };
-
   const handleDownloadFile = async (file: SharedFileMeta) => {
     const engine = engineRef.current;
     if (!engine) return;
     await engine.downloadFile(file);
-  };
-
-  const handleSubmitHomework = async (file: File, note: string) => {
-    if (!session) throw new Error('Session expirée');
-    const formData = new FormData();
-    formData.append('file', file);
-    formData.append('note', note);
-
-    const res = await fetch(hubUrl('/api/dropbox/submit'), {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${session.token}` },
-      body: formData,
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data.error || 'Échec du dépôt de devoir.');
-    }
-    if (data.dropbox) setDropbox(data.dropbox);
   };
 
   const handleStopAndroidRelay = async () => {
@@ -819,8 +892,45 @@ export default function App() {
     setActiveAndroidRelay(null);
   };
 
+  useEffect(() => {
+    if (!isNativeApp || !activeAndroidRelay) return;
+    const wifiCreds = activeAndroidRelay.ssid
+      ? {
+          ssid: activeAndroidRelay.ssid,
+          password: activeAndroidRelay.password,
+        }
+      : undefined;
+    const intervalId = window.setInterval(() => {
+      void getAndroidRelayServerStatus(wifiCreds)
+        .then((fresh) => {
+          if (!fresh?.running) return;
+          setActiveAndroidRelay((prev) => {
+            if (!prev) return prev;
+            if (
+              prev.relayUrl === fresh.url &&
+              prev.urlQrDataUrl === fresh.urlQrDataUrl &&
+              prev.filesCount === fresh.filesCount
+            ) {
+              return prev;
+            }
+            return {
+              ...prev,
+              relayUrl: fresh.url,
+              urlQrDataUrl: fresh.urlQrDataUrl,
+              filesCount: fresh.filesCount,
+            };
+          });
+        })
+        .catch(() => undefined);
+    }, 1500);
+    return () => {
+      window.clearInterval(intervalId);
+    };
+  }, [isNativeApp, activeAndroidRelay]);
+
   const handleActivateRelay = async (
-    readyFiles: SharedFileMeta[]
+    readyFiles: SharedFileMeta[],
+    relayMode: RelayNetworkMode = 'same_wifi'
   ): Promise<RelayActivationResult> => {
     if (!session || readyFiles.length === 0) {
       return {
@@ -829,29 +939,73 @@ export default function App() {
       };
     }
 
-    // Path 1: Native Android App -> stage files with SHA-256 check, spin up ephemeral Xender-style Wi-Fi + Java HTTP Relay Server!
+    const useEphemeralHotspot = requiresHotspotCreationForRelay(relayMode);
+
+    // Path 1: Native Android App -> stage files (prefer zero-copy from Téléchargements URI if already saved) + HTTP Relay Server
     if (isNativeApp) {
       let stagedCount = 0;
       for (const file of readyFiles) {
-        const streamUrl = hubUrl(`/api/files/${encodeURIComponent(file.id)}/stream`);
-        await stageAndroidRelayFile({
-          url: streamUrl,
-          token: session.token,
-          name: file.name,
-          mimeType: file.mimeType,
-          sha256: file.sha256,
-        });
+        const nativeUri = transfers[file.id]?.nativeUri || engineRef.current?.getNativeUri(file.id);
+        let stagedFromNative = false;
+        if (nativeUri) {
+          try {
+            await stageAndroidRelayUri({
+              uri: nativeUri,
+              name: file.name,
+              mimeType: file.mimeType,
+              sha256: file.sha256,
+            });
+            stagedFromNative = true;
+          } catch {
+            stagedFromNative = false;
+          }
+        }
+        if (!stagedFromNative) {
+          const streamUrl = hubUrl(`/api/files/${encodeURIComponent(file.id)}/stream`);
+          await stageAndroidRelayFile({
+            url: streamUrl,
+            token: session.token,
+            name: file.name,
+            mimeType: file.mimeType,
+            sha256: file.sha256,
+          });
+        }
         stagedCount += 1;
       }
 
-      const hotspotRes = await startAndroidLocalHotspot();
-      const relayWifi = { ssid: hotspotRes.ssid, password: hotspotRes.password };
-      const serverRes = await startAndroidRelayServer(8088, relayWifi);
+      if (useEphemeralHotspot) {
+        const hotspotRes = await startAndroidLocalHotspot();
+        const relayWifi = { ssid: hotspotRes.ssid, password: hotspotRes.password };
+        const serverRes = await startAndroidRelayServer(DEFAULT_ANDROID_RELAY_PORT, relayWifi);
+
+        const androidRelay: ActiveAndroidRelayInfo = {
+          mode: 'ephemeral_wifi',
+          ssid: hotspotRes.ssid || 'Wi-Fi Éphémère Android',
+          password: hotspotRes.password || null,
+          wifiQrDataUrl: hotspotRes.wifiQrDataUrl,
+          relayUrl: serverRes.url,
+          urlQrDataUrl: serverRes.urlQrDataUrl,
+          filesCount: stagedCount,
+          wave: 2,
+        };
+        setActiveAndroidRelay(androidRelay);
+
+        return {
+          status: 'android_relay_active',
+          message: `Hub Relais Android + Wi-Fi éphémère actif (${stagedCount} fichier(s) SHA-256).`,
+          androidRelay,
+        };
+      }
+
+      // Default: relay on the current shared Wi-Fi without forcing anyone to switch networks
+      await stopAndroidLocalHotspot().catch(() => undefined);
+      const serverRes = await startAndroidRelayServer(DEFAULT_ANDROID_RELAY_PORT);
 
       const androidRelay: ActiveAndroidRelayInfo = {
-        ssid: hotspotRes.ssid || 'Wi-Fi Éphémère Android',
-        password: hotspotRes.password || null,
-        wifiQrDataUrl: hotspotRes.wifiQrDataUrl,
+        mode: 'same_wifi',
+        ssid: null,
+        password: null,
+        wifiQrDataUrl: null,
         relayUrl: serverRes.url,
         urlQrDataUrl: serverRes.urlQrDataUrl,
         filesCount: stagedCount,
@@ -859,23 +1013,9 @@ export default function App() {
       };
       setActiveAndroidRelay(androidRelay);
 
-      // Re-check Android SoftAP IP 2.5s later in case Android assigned the gateway IPv4 slightly after onStarted()
-      setTimeout(() => {
-        void getAndroidRelayServerStatus(relayWifi)
-          .then((fresh) => {
-            if (!fresh.running || !fresh.url) return;
-            setActiveAndroidRelay((prev) =>
-              prev && prev.relayUrl !== fresh.url
-                ? { ...prev, relayUrl: fresh.url, urlQrDataUrl: fresh.urlQrDataUrl }
-                : prev
-            );
-          })
-          .catch(() => undefined);
-      }, 2500);
-
       return {
         status: 'android_relay_active',
-        message: `Hub Relais Android actif (${stagedCount} fichier(s) SHA-256).`,
+        message: `Relais Android actif sur le Wi-Fi actuel (${stagedCount} fichier(s) SHA-256).`,
         androidRelay,
       };
     }
@@ -895,8 +1035,9 @@ export default function App() {
     if (verifiedBlobs.length === 0) {
       return {
         status: 'needs_local_app',
-        message:
-          'Vos fichiers lourds ont été enregistrés directement dans votre dossier Téléchargements. Pour diffuser la Vague 2 sur un Wi-Fi éphémère, ouvrez l’application ClassMesh P2P sur ce PC, lancez le Hub et glissez-déposez les fichiers téléchargés.',
+        message: useEphemeralHotspot
+          ? 'Vos fichiers lourds ont été enregistrés directement dans votre dossier Téléchargements. Pour diffuser la Vague 2 sur un Wi-Fi éphémère, ouvrez l’application ClassMesh P2P sur ce PC, lancez le Hub et glissez-déposez les fichiers téléchargés.'
+          : 'Vos fichiers lourds ont été enregistrés directement dans votre dossier Téléchargements. Pour relayer sur le même Wi-Fi, ouvrez l’application ClassMesh P2P sur ce PC, lancez le Hub et glissez-déposez les fichiers téléchargés.',
       };
     }
 
@@ -929,6 +1070,7 @@ export default function App() {
           os: clientOs,
           openAccess: true,
           isRelay: true,
+          skipHotspot: !useEphemeralHotspot,
           relayWave: 2,
           relayOriginHub: hubLock.activeHostName || 'Hub Principal',
           originHint: localOrigin,
@@ -979,13 +1121,16 @@ export default function App() {
 
       return {
         status: 'switched_to_relay_host',
-        message: `Hub Relais local prêt sur votre PC (${uploadedMetas.length} fichier(s) transféré(s) avec SHA-256 vérifié). Basculez sur votre fenêtre ClassMesh P2P (http://127.0.0.1:3000) pour afficher le QR Code Wi-Fi éphémère à vos camarades de Vague 2.`,
+        message: useEphemeralHotspot
+          ? `Hub Relais local prêt sur votre PC (${uploadedMetas.length} fichier(s) transféré(s) avec SHA-256 vérifié). Basculez sur votre fenêtre ClassMesh P2P (http://127.0.0.1:3000) pour afficher le QR Code Wi-Fi éphémère à vos camarades de Vague 2.`
+          : `Hub Relais actif sur votre Wi-Fi actuel (${uploadedMetas.length} fichier(s) transféré(s) avec SHA-256 vérifié). Basculez sur votre fenêtre ClassMesh P2P (http://127.0.0.1:3000) pour afficher le QR Code de téléchargement sans faire changer de Wi-Fi.`,
       };
     } catch {
       return {
         status: 'needs_local_app',
-        message:
-          'Un navigateur web seul ne peut pas créer de point d’accès Wi-Fi éphémère. Lancez l’application Windows « ClassMesh P2P » sur cet ordinateur (ou utilisez l’application Android) puis cliquez à nouveau sur « Réessayer la détection du Hub local » pour transférer automatiquement vos fichiers vers votre Hub Relais Vague 2.',
+        message: useEphemeralHotspot
+          ? 'Un navigateur web seul ne peut pas créer de point d’accès Wi-Fi éphémère. Lancez l’application Windows « ClassMesh P2P » sur cet ordinateur (ou utilisez l’application Android) puis cliquez à nouveau sur « Réessayer la détection du Hub local ».'
+          : 'Un navigateur web seul ne peut pas ouvrir de serveur relais HTTP sur le réseau local. Lancez l’application Windows « ClassMesh P2P » sur cet ordinateur (ou utilisez l’application Android) puis cliquez à nouveau sur « Réessayer la détection du Hub local ».',
       };
     }
   };
@@ -998,7 +1143,7 @@ export default function App() {
       setScannerOpen(false);
       setAuthError(null);
 
-      // Direct HTTP Relay page (e.g., Android LocalRelayServer on port 8088) or another Hub origin in Web browser
+      // Direct HTTP Relay page (e.g., Android LocalRelayServer on port 33455) or another Hub origin in Web browser
       if (
         probeResult === 'http_relay' ||
         (!isNativeApp && payload.hubOrigin !== window.location.origin)
@@ -1048,9 +1193,9 @@ export default function App() {
   );
 
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-950 dark:text-slate-100">
+    <div className="min-h-screen flex flex-col cm-canvas text-slate-950 dark:text-[#eef3fb]">
       {hasWinOverlay && (
-        <div className="sticky top-0 z-40 h-9 electron-drag flex items-center gap-2 px-3 pr-36 border-b border-slate-200 dark:border-slate-800 bg-slate-50/95 dark:bg-slate-950/95 backdrop-blur-sm text-xs font-semibold text-slate-700 dark:text-slate-300 select-none">
+        <div className="sticky top-0 z-40 h-9 electron-drag flex items-center gap-2 px-3 pr-36 border-b border-slate-200 dark:border-[#1e3056]/80 bg-slate-50/95 dark:bg-[#081022]/95 backdrop-blur-sm text-xs font-semibold text-slate-700 dark:text-slate-300 select-none">
           <img
             src="/icon.svg"
             alt=""
@@ -1138,15 +1283,12 @@ export default function App() {
           <TeacherDashboard
             session={session}
             files={files}
-            dropbox={dropbox}
-            submissions={submissions}
             telemetry={telemetry}
             isDark={theme === 'dark'}
             clientOs={clientOs}
             isNativeApp={isNativeApp}
             onFileUploaded={handleFileUploaded}
             onDeleteFile={handleDeleteFile}
-            onUpdateDropbox={handleUpdateDropbox}
           />
         )}
 
@@ -1157,7 +1299,6 @@ export default function App() {
             isNativeApp={isNativeApp}
             isDark={theme === 'dark'}
             files={files}
-            dropbox={dropbox}
             telemetry={telemetry}
             transfers={transfers}
             webrtcSupported={webrtcSupported}
@@ -1165,7 +1306,8 @@ export default function App() {
             activeAndroidRelay={activeAndroidRelay}
             onToggleHttpFallback={setForceHttpFallback}
             onDownloadFile={handleDownloadFile}
-            onSubmitHomework={handleSubmitHomework}
+            onRefreshFiles={() => refreshFiles({ manual: true })}
+            isRefreshingFiles={isRefreshingFiles}
             onActivateRelay={handleActivateRelay}
             onStopAndroidRelay={handleStopAndroidRelay}
             onUpgradeToTeacher={handleUpgradeToTeacher}
@@ -1175,7 +1317,7 @@ export default function App() {
         )}
       </div>
 
-      <footer className="border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950">
+      <footer className="border-t border-slate-200/80 dark:border-[#1b2b4d]/70 bg-white/80 dark:bg-[#070f1f]/75 backdrop-blur-sm">
         <div className="mx-auto max-w-7xl px-4 sm:px-6 py-4 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
           <span>ClassMesh P2P</span>
           <span>Partage local hors-ligne pour la classe</span>

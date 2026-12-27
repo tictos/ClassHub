@@ -49,22 +49,6 @@ export interface SharedFileMeta {
   sha256?: string;
 }
 
-export interface HomeworkSubmission {
-  id: string;
-  studentName: string;
-  fileName: string;
-  size: number;
-  submittedAt: string;
-  note: string;
-}
-
-export interface DropboxState {
-  isOpen: boolean;
-  title: string;
-  instructions: string;
-  submissionsCount: number;
-}
-
 export type ClientArch = 'x64' | 'arm64' | 'unknown';
 
 export type PeerConnectionState = 'active' | 'sleeping';
@@ -180,4 +164,6 @@ export interface TransferProgressState {
   integrityRetried?: boolean;
   errorMessage?: string;
   downloadUrl?: string;
+  nativeUri?: string;
+  savedFilename?: string;
 }

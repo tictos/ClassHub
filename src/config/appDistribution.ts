@@ -19,6 +19,8 @@ export interface AppDistributionConfig {
   windowsX64Url?: string;
   /** Lien externe optionnel vers l'installateur Windows ARM64 (.exe) sur GitHub Releases */
   windowsArm64Url?: string;
+  /** Lien externe optionnel vers l'installateur macOS Apple Silicon (.dmg) sur GitHub Releases */
+  macosArm64Url?: string;
 }
 
 const DEFAULT_PLAYSTORE_TEST_URL = 'https://play.google.com/apps/testing/com.tictechdigital.classmesh';
@@ -36,4 +38,5 @@ export const APP_DISTRIBUTION: AppDistributionConfig = {
   playStoreTestersGroupUrl: (env.VITE_PLAYSTORE_GROUP_URL || DEFAULT_PLAYSTORE_GROUP_URL).trim(),
   windowsX64Url: (env.VITE_WINDOWS_X64_URL || '').trim(),
   windowsArm64Url: (env.VITE_WINDOWS_ARM64_URL || '').trim(),
+  macosArm64Url: (env.VITE_MACOS_ARM64_URL || '').trim(),
 };

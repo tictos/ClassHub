@@ -11,10 +11,10 @@ interface DesktopBridge {
 
 export function useTheme() {
   const [theme, setTheme] = useState<ThemeMode>(() => {
-    if (typeof window === 'undefined') return 'light';
+    if (typeof window === 'undefined') return 'dark';
     const saved = window.localStorage.getItem('classmesh-theme');
     if (saved === 'dark' || saved === 'light') return saved;
-    return 'light';
+    return 'dark';
   });
 
   useEffect(() => {
@@ -29,7 +29,7 @@ export function useTheme() {
 
     const metaTheme = document.querySelector('meta[name="theme-color"]');
     if (metaTheme) {
-      metaTheme.setAttribute('content', theme === 'dark' ? '#020617' : '#F8FAFC');
+      metaTheme.setAttribute('content', theme === 'dark' ? '#060D1C' : '#F8FAFC');
     }
 
     const desktop = (window as unknown as { classMeshDesktop?: DesktopBridge }).classMeshDesktop;

@@ -7,6 +7,10 @@ import type {
 import { ChunkStorage } from './chunkStorage.ts';
 import { hubUrl, isNativeCapacitorApp } from './hubOrigin.ts';
 import {
+  downloadFileToAndroidDownloads,
+  isAndroidNativeDownloadAvailable,
+} from './nativeDownload.ts';
+import {
   DEFAULT_HTTP_CHUNK_TIMEOUT_MS,
   DEFAULT_HTTP_MAX_RETRIES,
   PeerHealthTracker,
@@ -140,6 +144,7 @@ export class HybridTransferEngine {
   private activeDownloads = new Map<string, TransferProgressState>();
   private inProgressFileIds = new Set<string>();
   private downloadedBlobs = new Map<string, Blob>();
+  private nativeDownloadedUris = new Map<string, string>();
   private forceHttpFallback = false;
   private destroyed = false;
   private wakeLockSentinel: WakeLockSentinelLike | null = null;
@@ -187,6 +192,10 @@ export class HybridTransferEngine {
       }
     }
     return null;
+  }
+
+  getNativeUri(fileId: string): string | null {
+    return this.nativeDownloadedUris.get(fileId) ?? null;
   }
 
   private async acquireWakeLock(): Promise<void> {
@@ -732,8 +741,52 @@ export class HybridTransferEngine {
     };
 
     try {
+      // Android Native App: stream directly over bound Wi-Fi socket into the phone's Downloads folder
+      // (bypasses external DownloadManager which drops onto 4G/5G and stalls with "échec de téléchargement de stream").
+      if (isNativeCapacitorApp() && isAndroidNativeDownloadAvailable()) {
+        const streamUrl = hubUrl(`/api/files/${encodeURIComponent(file.id)}/stream`);
+        state.mode = 'direct_http';
+        this.emitProgress(state);
+
+        const res = await downloadFileToAndroidDownloads({
+          fileId: file.id,
+          url: streamUrl,
+          token: this.token,
+          filename: file.name,
+          mimeType: file.mimeType,
+          size: file.size,
+          sha256: file.sha256,
+          onProgress: (ev) => {
+            const total = Math.max(file.size, ev.totalBytes, 1);
+            const chunks = Math.max(1, state.totalChunks);
+            state.bytesReceived = Math.min(total, ev.bytesReceived);
+            state.bytesFromHost = state.bytesReceived;
+            state.totalBytes = Math.max(file.size, ev.totalBytes);
+            state.speedBytesPerSec = ev.speedBytesPerSec;
+            state.completedChunks = Math.min(chunks, Math.floor((state.bytesReceived / total) * chunks));
+            this.emitProgress(state);
+          },
+        });
+
+        const finalSize = res.size > 0 ? res.size : file.size;
+        state.bytesReceived = finalSize;
+        state.bytesFromHost = finalSize;
+        state.totalBytes = Math.max(file.size, finalSize);
+        state.completedChunks = Math.max(1, state.totalChunks);
+        state.integrityVerified = res.shaVerified;
+        state.nativeUri = res.uri || undefined;
+        state.savedFilename = res.filename || file.name;
+        state.status = 'completed';
+        if (res.uri) {
+          this.nativeDownloadedUris.set(file.id, res.uri);
+        }
+        updateSpeed();
+        this.emitProgress(state);
+        return;
+      }
+
       // Synchronous native stream download BEFORE any `await` so user gesture is preserved
-      // and browsers/Electron/Android save straight into Téléchargements on the initial click.
+      // and browsers/Electron save straight into Téléchargements on the initial click.
       if (
         shouldUseImmediateStreamDownload({
           isChunkedP2P: file.isChunkedP2P,
@@ -1019,5 +1072,6 @@ export class HybridTransferEngine {
     this.inProgressFileIds.clear();
     void this.releaseWakeLockIfIdle();
     this.downloadedBlobs.clear();
+    this.nativeDownloadedUris.clear();
   }
 }

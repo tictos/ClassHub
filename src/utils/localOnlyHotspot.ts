@@ -77,6 +77,8 @@ export async function disconnectAndroidWifi(): Promise<{ disconnected: boolean }
   return LocalOnlyHotspotNative.disconnectWifi();
 }
 
+export const DEFAULT_ANDROID_RELAY_PORT = 33455;
+
 export interface AndroidRelayFileEntry {
   id: string;
   name: string;
@@ -87,6 +89,7 @@ export interface AndroidRelayFileEntry {
 export interface AndroidRelayServerStatus {
   running: boolean;
   ip: string;
+  ipPending?: boolean;
   port: number;
   url: string;
   candidateUrls?: string[];
@@ -99,6 +102,12 @@ interface LocalRelayServerNativePlugin {
     url: string;
     token?: string;
     name: string;
+    mimeType?: string;
+    sha256?: string;
+  }): Promise<{ id: string; name: string; size: number; sha256: string; stagedCount: number }>;
+  stageFromUri(opts: {
+    uri: string;
+    name?: string;
     mimeType?: string;
     sha256?: string;
   }): Promise<{ id: string; name: string; size: number; sha256: string; stagedCount: number }>;
@@ -134,8 +143,17 @@ export async function stageAndroidRelayFile(opts: {
   return LocalRelayServerNative.stageFromUrl(opts);
 }
 
+export async function stageAndroidRelayUri(opts: {
+  uri: string;
+  name?: string;
+  mimeType?: string;
+  sha256?: string;
+}): Promise<{ id: string; name: string; size: number; sha256: string; stagedCount: number }> {
+  return LocalRelayServerNative.stageFromUri(opts);
+}
+
 export async function startAndroidRelayServer(
-  port = 8088,
+  port = DEFAULT_ANDROID_RELAY_PORT,
   wifi?: { ssid?: string | null; password?: string | null }
 ): Promise<AndroidRelayServerStatus & { urlQrDataUrl: string | null }> {
   const res = await LocalRelayServerNative.startServer({ port });
@@ -155,6 +173,58 @@ export async function getAndroidRelayServerStatus(
     : '';
   const urlQrDataUrl = qrPayload ? await buildUrlQr(qrPayload) : null;
   return { ...res, urlQrDataUrl };
+}
+
+export function shouldPollAndroidRelayIp(
+  status: Pick<AndroidRelayServerStatus, 'running' | 'ip' | 'url' | 'ipPending'> | null | undefined
+): boolean {
+  if (!status?.running) return false;
+  return Boolean(status.ipPending) || !status.ip?.trim() || !status.url?.trim();
+}
+
+export function hasAndroidRelayStatusChanged(
+  prev: (AndroidRelayServerStatus & { urlQrDataUrl?: string | null }) | null | undefined,
+  next: (AndroidRelayServerStatus & { urlQrDataUrl?: string | null }) | null | undefined
+): boolean {
+  if (!prev && !next) return false;
+  if (!prev || !next) return true;
+  if (
+    prev.running !== next.running ||
+    prev.ip !== next.ip ||
+    Boolean(prev.ipPending) !== Boolean(next.ipPending) ||
+    prev.port !== next.port ||
+    prev.url !== next.url ||
+    prev.filesCount !== next.filesCount ||
+    (prev.urlQrDataUrl ?? null) !== (next.urlQrDataUrl ?? null)
+  ) {
+    return true;
+  }
+  const prevCandidates = Array.isArray(prev.candidateUrls) ? prev.candidateUrls.join('|') : '';
+  const nextCandidates = Array.isArray(next.candidateUrls) ? next.candidateUrls.join('|') : '';
+  if (prevCandidates !== nextCandidates) return true;
+
+  const prevFiles = Array.isArray(prev.files) ? prev.files : [];
+  const nextFiles = Array.isArray(next.files) ? next.files : [];
+  if (prevFiles.length !== nextFiles.length) return true;
+  for (let i = 0; i < prevFiles.length; i += 1) {
+    if (
+      prevFiles[i].id !== nextFiles[i].id ||
+      prevFiles[i].size !== nextFiles[i].size ||
+      prevFiles[i].sha256 !== nextFiles[i].sha256
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function formatAndroidRelayUrlOrPending(
+  status: Pick<AndroidRelayServerStatus, 'url' | 'port'> | null | undefined
+): string {
+  const cleanUrl = status?.url?.trim();
+  if (cleanUrl) return cleanUrl;
+  const activePort = status?.port && status.port > 0 ? status.port : DEFAULT_ANDROID_RELAY_PORT;
+  return `Détection de l’adresse locale… (port ${activePort})`;
 }
 
 export function collectSecondaryRelayUrls(

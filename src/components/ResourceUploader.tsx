@@ -1,5 +1,6 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
+  ChevronDown,
   FileUp,
   FolderArchive,
   FolderOpen,
@@ -504,7 +505,7 @@ export const ResourceUploader: React.FC<ResourceUploaderProps> = ({
   return (
     <section
       aria-labelledby={`${inputId}-heading`}
-      className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6"
+      className="rounded-2xl border cm-card-amber p-5 sm:p-6"
     >
       <div>
         <h2
@@ -513,7 +514,7 @@ export const ResourceUploader: React.FC<ResourceUploaderProps> = ({
         >
           {heading}
         </h2>
-        <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+        <p className="mt-1 text-xs text-slate-600 dark:text-[#d9be93]">
           {subtitle}
         </p>
       </div>
@@ -526,46 +527,54 @@ export const ResourceUploader: React.FC<ResourceUploaderProps> = ({
           }}
           onDragLeave={() => setIsDragging(false)}
           onDrop={(e) => void handleDrop(e)}
-          className={`rounded-xl border-2 border-dashed p-4 sm:p-6 text-center transition-colors ${
+          className={`rounded-2xl border-2 border-dashed p-5 sm:p-7 text-center transition-colors ${
             isDragging
-              ? 'border-blue-600 bg-blue-50/70 dark:bg-blue-950/30'
-              : 'border-slate-300 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950/50'
+              ? 'border-amber-500 bg-amber-100/60 dark:bg-[#2d1e07]'
+              : 'border-amber-500/70 dark:border-[#c27803]/85 bg-amber-50/45 dark:bg-[#1c1306]/85'
           }`}
         >
           {selection?.kind === 'folder' && folderSummary ? (
-            <div data-testid="selected-folder-preview" className="space-y-2">
-              <FolderArchive
-                className="w-8 h-8 mx-auto text-blue-600 dark:text-blue-400"
-                aria-hidden="true"
-              />
-              <div className="flex flex-wrap items-center justify-center gap-2">
-                <p className="text-sm font-bold text-slate-950 dark:text-white">
-                  Dossier « {folderSummary.folderName}/ » · {folderSummary.fileCount} fichier(s) (
-                  {formatBytes(folderSummary.totalBytes)})
-                </p>
+            <div
+              data-testid="selected-folder-preview"
+              className="rounded-xl border cm-card-emerald p-4 text-left space-y-2.5 max-w-2xl mx-auto"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="rounded-lg bg-emerald-100 dark:bg-[#0b3b2c] p-2 text-emerald-700 dark:text-[#34d399] shrink-0">
+                    <FolderArchive className="w-5 h-5" aria-hidden="true" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-sm font-bold text-slate-950 dark:text-white truncate">
+                      Dossier « {folderSummary.folderName}/ »
+                    </p>
+                    <p className="text-xs text-slate-600 dark:text-[#96b8ab] tabular-nums">
+                      {folderSummary.fileCount} fichier(s) · {formatBytes(folderSummary.totalBytes)} · Prêt pour l’envoi
+                    </p>
+                  </div>
+                </div>
                 <button
                   type="button"
                   onClick={clearInputs}
                   aria-label="Retirer le dossier sélectionné"
-                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  className="inline-flex items-center gap-1 rounded-lg border cm-inset px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#10253a] cursor-pointer shrink-0"
                 >
                   <X className="w-3 h-3" aria-hidden="true" />
                   Effacer
                 </button>
               </div>
-              <p className="text-xs text-slate-600 dark:text-slate-400">
-                Sera empaqueté automatiquement en{' '}
-                <strong className="font-mono text-slate-800 dark:text-slate-200">
+              <p className="text-xs text-slate-600 dark:text-[#b6dfd0]">
+                Empaqueté automatiquement en{' '}
+                <strong className="font-mono text-slate-900 dark:text-white">
                   {folderSummary.archiveName}
                 </strong>{' '}
-                en conservant tous les sous-dossiers pour un téléchargement P2P en 1 clic.
+                en conservant toute l’arborescence.
               </p>
               {folderSummary.samplePaths.length > 0 && (
-                <div className="mt-1 flex flex-wrap justify-center gap-1.5 text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                <div className="flex flex-wrap gap-1.5 text-[11px] font-mono text-slate-600 dark:text-[#96b8ab]">
                   {folderSummary.samplePaths.map((p) => (
                     <span
                       key={p}
-                      className="rounded bg-slate-200/70 dark:bg-slate-800 px-2 py-0.5 max-w-[240px] truncate"
+                      className="rounded-md bg-white/80 dark:bg-[#091c17] border border-emerald-200/70 dark:border-[#185943] px-2 py-0.5 max-w-[240px] truncate"
                     >
                       {p}
                     </span>
@@ -579,47 +588,50 @@ export const ResourceUploader: React.FC<ResourceUploaderProps> = ({
               )}
             </div>
           ) : selection?.kind === 'files' && selection.files.length > 0 ? (
-            <div className="space-y-1.5">
-              <FileUp
-                className="w-7 h-7 mx-auto text-blue-600 dark:text-blue-400"
-                aria-hidden="true"
-              />
-              <div className="flex flex-wrap items-center justify-center gap-2">
-                <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  {selection.files.length === 1
-                    ? `${selection.files[0].name} (${formatBytes(selection.files[0].size)})`
-                    : `${selection.files.length} fichiers sélectionnés (${formatBytes(filesTotalBytes)})`}
-                </p>
-                <button
-                  type="button"
-                  onClick={clearInputs}
-                  aria-label="Effacer la sélection"
-                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                >
-                  <X className="w-3 h-3" aria-hidden="true" />
-                  Effacer
-                </button>
+            <div className="rounded-xl border cm-card-emerald p-4 text-left flex items-center justify-between gap-3 max-w-xl mx-auto">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="rounded-lg bg-emerald-100 dark:bg-[#0b3b2c] p-2 text-emerald-700 dark:text-[#34d399] shrink-0">
+                  <FileUp className="w-5 h-5" aria-hidden="true" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-sm font-bold text-slate-950 dark:text-white truncate">
+                    {selection.files.length === 1
+                      ? selection.files[0].name
+                      : `${selection.files.length} fichiers sélectionnés`}
+                  </p>
+                  <p className="text-xs text-slate-600 dark:text-[#96b8ab] tabular-nums">
+                    {selection.files.length === 1
+                      ? `${formatBytes(selection.files[0].size)} · Prêt pour l’envoi`
+                      : `${formatBytes(filesTotalBytes)} · Prêts pour l’envoi`}
+                  </p>
+                </div>
               </div>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Prêt à publier sur le réseau local
-              </p>
+              <button
+                type="button"
+                onClick={clearInputs}
+                aria-label="Effacer la sélection"
+                className="inline-flex items-center gap-1 rounded-lg border cm-inset px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#10253a] cursor-pointer shrink-0"
+              >
+                <X className="w-3 h-3" aria-hidden="true" />
+                Effacer
+              </button>
             </div>
           ) : (
             <>
-              <Upload className="w-7 h-7 mx-auto text-slate-400" aria-hidden="true" />
-              <p className="mt-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Glissez-déposez des fichiers ou un dossier ici
+              <Upload className="w-8 h-8 mx-auto text-amber-600 dark:text-[#f59e0b]" aria-hidden="true" />
+              <p className="mt-2.5 text-sm sm:text-base font-bold text-slate-950 dark:text-white">
+                Choisir un fichier ou un dossier sur l’appareil
               </p>
-              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                Tous formats · Fichiers ou dossiers complets
+              <p className="mt-1 text-xs text-slate-600 dark:text-[#d9be93]">
+                Transfert local instantané sans données mobiles · Tous formats
               </p>
             </>
           )}
 
-          <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
+          <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
             <label
               htmlFor={inputId}
-              className="inline-flex items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 px-4 py-2 text-xs font-semibold text-slate-900 dark:text-slate-100 cursor-pointer transition-colors"
+              className="inline-flex items-center gap-2 rounded-xl border border-amber-400/70 dark:border-[#a3670c] bg-white dark:bg-[#2a1b07] hover:bg-amber-50 dark:hover:bg-[#3a260a] px-4 py-2 text-xs font-bold text-slate-900 dark:text-[#fde68a] cursor-pointer transition-colors"
             >
               <FolderOpen className="w-3.5 h-3.5" aria-hidden="true" />
               Choisir des fichiers
@@ -635,7 +647,7 @@ export const ResourceUploader: React.FC<ResourceUploaderProps> = ({
 
             <label
               htmlFor={folderInputId}
-              className="inline-flex items-center gap-2 rounded-lg border border-blue-300 dark:border-blue-800 bg-blue-50/70 dark:bg-blue-950/40 hover:bg-blue-100 dark:hover:bg-blue-950/70 px-4 py-2 text-xs font-semibold text-blue-800 dark:text-blue-200 cursor-pointer transition-colors"
+              className="inline-flex items-center gap-2 rounded-xl border border-blue-300 dark:border-[#3465c8] bg-blue-50 dark:bg-[#0d2250] hover:bg-blue-100 dark:hover:bg-[#14306b] px-4 py-2 text-xs font-bold text-blue-800 dark:text-[#cfe1ff] cursor-pointer transition-colors"
             >
               <FolderUp className="w-3.5 h-3.5" aria-hidden="true" />
               Choisir un dossier complet
@@ -661,49 +673,61 @@ export const ResourceUploader: React.FC<ResourceUploaderProps> = ({
           <div>
             <label
               htmlFor={`${inputId}-category`}
-              className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5"
+              className="block text-xs font-semibold text-slate-700 dark:text-[#f4dbb2] mb-1.5"
             >
               Type de ressource
             </label>
-            <select
-              id={`${inputId}-category`}
-              value={category}
-              onChange={(e) => setCategory(e.target.value as ResourceCategory)}
-              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2.5 text-sm text-slate-950 dark:text-white focus:border-blue-600 focus:outline-none"
-            >
-              {CATEGORY_OPTIONS.map((opt) => (
-                <option key={opt} value={opt}>
-                  {getCategoryLabel(opt)}
-                </option>
-              ))}
-            </select>
+            <div className="relative">
+              <select
+                id={`${inputId}-category`}
+                value={category}
+                onChange={(e) => setCategory(e.target.value as ResourceCategory)}
+                className="w-full appearance-none rounded-xl border cm-inset pl-3.5 pr-9 py-2.5 text-sm text-slate-950 dark:text-white focus:border-amber-500 focus:outline-none focus:ring-2 focus:ring-amber-500/25 cursor-pointer"
+              >
+                {CATEGORY_OPTIONS.map((opt) => (
+                  <option key={opt} value={opt}>
+                    {getCategoryLabel(opt)}
+                  </option>
+                ))}
+              </select>
+              <ChevronDown
+                className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500 dark:text-[#d9be93]"
+                aria-hidden="true"
+              />
+            </div>
           </div>
 
           <div>
             <label
               htmlFor={`${inputId}-os`}
-              className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5"
+              className="block text-xs font-semibold text-slate-700 dark:text-[#f4dbb2] mb-1.5"
             >
               Système d’exploitation cible
             </label>
-            <select
-              id={`${inputId}-os`}
-              value={targetOs}
-              onChange={(e) => setTargetOs(e.target.value as TargetOS)}
-              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2.5 text-sm text-slate-950 dark:text-white focus:border-blue-600 focus:outline-none"
-            >
-              {OS_OPTIONS.map((opt) => (
-                <option key={opt} value={opt}>
-                  {getOSLabel(opt)}
-                </option>
-              ))}
-            </select>
+            <div className="relative">
+              <select
+                id={`${inputId}-os`}
+                value={targetOs}
+                onChange={(e) => setTargetOs(e.target.value as TargetOS)}
+                className="w-full appearance-none rounded-xl border cm-inset pl-3.5 pr-9 py-2.5 text-sm text-slate-950 dark:text-white focus:border-amber-500 focus:outline-none focus:ring-2 focus:ring-amber-500/25 cursor-pointer"
+              >
+                {OS_OPTIONS.map((opt) => (
+                  <option key={opt} value={opt}>
+                    {getOSLabel(opt)}
+                  </option>
+                ))}
+              </select>
+              <ChevronDown
+                className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500 dark:text-[#d9be93]"
+                aria-hidden="true"
+              />
+            </div>
           </div>
         </div>
 
         {uploadProgress !== null && (
           <div className="space-y-1.5">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-medium text-slate-700 dark:text-slate-300 tabular-nums">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-medium text-slate-700 dark:text-[#f4dbb2] tabular-nums">
               <span>
                 {uploadProgress.phase === 'packing'
                   ? uploadProgress.label
@@ -715,10 +739,10 @@ export const ResourceUploader: React.FC<ResourceUploaderProps> = ({
               </span>
               <span className="font-mono font-semibold">{uploadProgress.percent} %</span>
             </div>
-            <div className="h-2.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+            <div className="h-2.5 rounded-full bg-slate-200 dark:bg-[#091224] overflow-hidden">
               <div
                 className={`h-full transition-all duration-150 ${
-                  uploadProgress.phase === 'packing' ? 'bg-emerald-600' : 'bg-blue-600'
+                  uploadProgress.phase === 'packing' ? 'bg-[#2fb37c]' : 'bg-[#e88c0d]'
                 }`}
                 style={{ width: `${Math.max(uploadProgress.percent, 2)}%` }}
               />
@@ -729,7 +753,7 @@ export const ResourceUploader: React.FC<ResourceUploaderProps> = ({
         {uploadError && (
           <div
             role="alert"
-            className="rounded-lg border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/50 px-3.5 py-2.5 text-xs font-medium text-red-800 dark:text-red-200"
+            className="rounded-xl border border-red-300 dark:border-red-800/80 bg-red-50 dark:bg-red-950/50 px-3.5 py-2.5 text-xs font-medium text-red-800 dark:text-red-200"
           >
             {uploadError}
           </div>
@@ -738,7 +762,7 @@ export const ResourceUploader: React.FC<ResourceUploaderProps> = ({
         {uploadSuccess && (
           <div
             role="status"
-            className="rounded-lg border border-emerald-300 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/50 px-3.5 py-2.5 text-xs font-medium text-emerald-800 dark:text-emerald-200"
+            className="rounded-xl border border-emerald-300 dark:border-[#1f9d6d] bg-emerald-50 dark:bg-[#082d22] px-3.5 py-2.5 text-xs font-medium text-emerald-800 dark:text-[#6ee7b7]"
           >
             {uploadSuccess}
           </div>
@@ -748,7 +772,7 @@ export const ResourceUploader: React.FC<ResourceUploaderProps> = ({
           <button
             type="submit"
             disabled={uploadProgress !== null}
-            className="inline-flex items-center justify-center gap-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 px-5 py-2.5 text-sm font-semibold text-white transition-colors cursor-pointer min-h-[42px] w-full sm:w-auto"
+            className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#e88c0d] hover:bg-[#f59e0b] disabled:opacity-60 px-6 py-2.5 text-sm font-bold text-[#140b02] transition-colors cursor-pointer min-h-[44px] w-full sm:w-auto"
           >
             {selection?.kind === 'folder' ? (
               <FolderArchive className="w-4 h-4" aria-hidden="true" />
@@ -770,7 +794,7 @@ export const ResourceUploader: React.FC<ResourceUploaderProps> = ({
             <button
               type="button"
               onClick={handleCancelUpload}
-              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/40 hover:bg-red-100 dark:hover:bg-red-950/70 px-4 py-2.5 text-xs font-semibold text-red-700 dark:text-red-300 transition-colors cursor-pointer min-h-[42px] w-full sm:w-auto"
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-red-300 dark:border-red-800/80 bg-red-50 dark:bg-red-950/45 hover:bg-red-100 dark:hover:bg-red-950/75 px-4 py-2.5 text-xs font-semibold text-red-700 dark:text-red-300 transition-colors cursor-pointer min-h-[44px] w-full sm:w-auto"
             >
               <X className="w-3.5 h-3.5" aria-hidden="true" />
               Annuler le transfert

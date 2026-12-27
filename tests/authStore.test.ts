@@ -148,17 +148,39 @@ test('FileStore starts completely empty and only exposes files explicitly upload
   }
 });
 
-test('FileStore chunked upload assembles multi-chunk files cleanly, enforces capacity, and cleans up on abort', async () => {
+test('FileStore accepts 1 To+ files when disk space allows, rejects only on real low disk (507) or explicit quota (413), and cleans up on abort', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'classmesh-test-chunked-'));
   try {
-    const store = new FileStore(tmpDir);
+    // Default mode: no artificial 50 Go limit — 1 To (1024^4 bytes) is accepted when OS disk has space
+    const oneTbBytes = 1024 * 1024 * 1024 * 1024;
+    const tbStore = new FileStore(tmpDir, {
+      getAvailableDiskBytes: () => 2 * oneTbBytes,
+    });
+    assert.equal(tbStore.checkStorageCapacity(oneTbBytes).ok, true);
+    assert.ok(tbStore.getEffectiveStorageLimitBytes() > oneTbBytes);
 
-    // Quota rejects > 50 Go cleanly with 413
-    const overLimit = store.checkStorageCapacity(60 * 1024 * 1024 * 1024);
-    assert.equal(overLimit.ok, false);
-    if (!overLimit.ok) {
-      assert.equal(overLimit.status, 413);
+    // Real low OS disk space returns 507 Insufficient Storage
+    const lowDiskStore = new FileStore(tmpDir, {
+      getAvailableDiskBytes: () => 200 * 1024 * 1024,
+    });
+    const noDiskSpace = lowDiskStore.checkStorageCapacity(1024 * 1024 * 1024);
+    assert.equal(noDiskSpace.ok, false);
+    if (!noDiskSpace.ok) {
+      assert.equal(noDiskSpace.status, 507);
     }
+
+    // Explicit admin quota override still returns 413 if configured
+    const quotaStore = new FileStore(tmpDir, {
+      getAvailableDiskBytes: () => 2 * oneTbBytes,
+      maxStorageBytes: 10 * 1024 * 1024 * 1024,
+    });
+    const overQuota = quotaStore.checkStorageCapacity(12 * 1024 * 1024 * 1024);
+    assert.equal(overQuota.ok, false);
+    if (!overQuota.ok) {
+      assert.equal(overQuota.status, 413);
+    }
+
+    const store = new FileStore(tmpDir);
 
     // Multi-chunk upload lifecycle
     const part1 = Buffer.from('AAAA-HEADER-PART-1-');
@@ -392,6 +414,44 @@ test('Student joining by default can upgrade in-session to Teacher via /api/auth
       }),
     });
     assert.equal(initUp.status, 201);
+  } finally {
+    hub.fileStore.purgeSession();
+    hub.io.close();
+    hub.httpServer.close();
+  }
+});
+
+test('Dropbox feature is removed and /api/dropbox endpoints return 404', async () => {
+  const { createHubServer } = await import('../server/hubServer.ts');
+  const hub = createHubServer(0);
+  await new Promise<void>((resolve) => hub.httpServer.listen(0, '127.0.0.1', () => resolve()));
+
+  try {
+    const addr = hub.httpServer.address();
+    assert.ok(addr && typeof addr === 'object');
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    const claimRes = await fetch(`${base}/api/host/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ displayName: 'PC Sans Dropbox', os: 'linux' }),
+    });
+    assert.equal(claimRes.status, 200);
+    const claimJson = (await claimRes.json()) as {
+      session: { token: string };
+      dropbox?: unknown;
+    };
+    assert.equal(claimJson.dropbox, undefined);
+
+    const statusRes = await fetch(`${base}/api/hub/status`);
+    assert.equal(statusRes.status, 200);
+    const statusJson = (await statusRes.json()) as Record<string, unknown>;
+    assert.equal('dropboxOpen' in statusJson, false);
+
+    const dropboxRes = await fetch(`${base}/api/dropbox`, {
+      headers: { Authorization: `Bearer ${claimJson.session.token}` },
+    });
+    assert.equal(dropboxRes.status, 404);
   } finally {
     hub.fileStore.purgeSession();
     hub.io.close();

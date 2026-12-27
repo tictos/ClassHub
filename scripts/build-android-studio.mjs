@@ -151,22 +151,20 @@ Option A — Interface Android Studio (recommandé pour signer votre AAB) :
 Option B — Terminal :
   ./gradlew bundleRelease
 
-4. CONNEXION AU HUB, MODE WI-FI ÉPHÉMÈRE & HUB RELAIS CASCADE (VAGUE 2)
------------------------------------------------------------------------
-- Mode Pont Wi-Fi éphémère (LocalOnlyHotspotPlugin.java) :
-  Utilise WifiManager.startLocalOnlyHotspot() (Android 8+) pour créer un réseau
-  Wi-Fi jetable à clé aléatoire unique (zéro mot de passe personnel, zéro 4G/5G),
-  détruit automatiquement dès l'arrêt.
+4. CONNEXION AU HUB, PARTAGE DIRECT & HUB RELAIS CASCADE (VAGUE 2)
+--------------------------------------------------------------------
+- Téléchargement natif direct dans Téléchargements (NativeDownloadPlugin.java) :
+  Sur Android, les téléchargements passent directement par le socket Wi-Fi actif
+  et s'enregistrent dans le dossier public Téléchargements (MediaStore.Downloads sur Android 10+),
+  sans jamais dévier sur les données mobiles ni rester bloqués en "échec de téléchargement de stream".
 - Mode Hub Relais Cascade Vague 2 (LocalRelayServerPlugin.java) :
-  Une fois ses fichiers téléchargés, un élève peut cliquer sur « Activer le Relais
-  Android » : l'application met en cache les fichiers avec contrôle SHA-256, ouvre
-  son propre Wi-Fi éphémère + serveur HTTP Range local (port 8088) et affiche 2 QR
-  Codes pour servir 8 à 12 camarades supplémentaires sans routeur !
+  Par défaut, le Relais s'active directement sur le Wi-Fi actuel (port 33455) sans forcer
+  les autres appareils à changer de réseau ; l'option « Wi-Fi éphémère (Mode Xender) »
+  reste disponible via LocalOnlyHotspotPlugin.java lorsqu'un réseau séparé est nécessaire.
 - Connexion au PC Hôte :
   Dans l'application ClassMesh P2P, saisissez l'adresse IP affichée sur le PC Hôte
   (ex. 192.168.137.1:3000, ou 10.0.2.2:3000 dans l'émulateur Android Studio).
-- L'application autorise le trafic HTTP local (cleartext LAN) et utilise le
-  gestionnaire de téléchargements natif Android (dossier Téléchargements).
+- L'application autorise le trafic HTTP local (cleartext LAN).
 `;
   fs.writeFileSync(path.join(projectDir, 'README-ANDROID-STUDIO.txt'), readme, 'utf8');
 }
@@ -232,10 +230,10 @@ async function main() {
   const tmpZip = path.join(STAGE_DIR, OUTPUT_ZIP_NAME);
   zipStandaloneAndroidProject(stagedProjectDir, PROJECT_FOLDER_NAME, tmpZip);
 
-  // 4. Clean out Apple/macOS/iOS/old Android tar.gz archives per user request, keep verified Windows zips
+  // 4. Clean out iOS/old Android tar.gz archives, keep verified Windows and macOS releases
   for (const existing of fs.readdirSync(RELEASES_DIR)) {
     if (
-      /mac-|ios-project|android-project\.tar\.gz/i.test(existing)
+      /ios-project|android-project\.tar\.gz/i.test(existing)
     ) {
       fs.rmSync(path.join(RELEASES_DIR, existing), { force: true });
     }

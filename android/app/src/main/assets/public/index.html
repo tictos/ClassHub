@@ -15,8 +15,8 @@
     />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="theme-color" content="#F8FAFC" />
-    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#060D1C" />
+    <meta name="color-scheme" content="dark light" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -26,16 +26,20 @@
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <script>
       try {
-        if (localStorage.getItem('classmesh-theme') === 'dark') {
+        var saved = localStorage.getItem('classmesh-theme');
+        if (saved !== 'light') {
           document.documentElement.classList.add('dark');
           document.documentElement.style.colorScheme = 'dark';
         }
-      } catch (e) {}
+      } catch (e) {
+        document.documentElement.classList.add('dark');
+        document.documentElement.style.colorScheme = 'dark';
+      }
     </script>
-    <script type="module" crossorigin src="/assets/index-ivitiXOc.js"></script>
-    <link rel="stylesheet" crossorigin href="/assets/index-CrgXiMh8.css">
+    <script type="module" crossorigin src="/assets/index-BycCIz9C.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-COActfji.css">
   </head>
-  <body class="bg-slate-50 text-slate-950 dark:bg-slate-950 dark:text-slate-100 antialiased selection:bg-blue-600 selection:text-white overflow-x-clip">
+  <body class="bg-slate-50 text-slate-950 dark:bg-[#060d1c] dark:text-[#eef3fb] antialiased selection:bg-blue-600 selection:text-white overflow-x-clip">
     <div id="root"></div>
   </body>
 </html>

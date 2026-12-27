@@ -1,13 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-export type ReleasePlatformId = 'android' | 'win-x64' | 'win-arm64';
+export type ReleasePlatformId = 'android' | 'win-x64' | 'win-arm64' | 'mac-arm64';
 
 export type ReleaseArtifactKind = 'binary' | 'android_studio' | 'unavailable';
 
 export interface ReleaseArtifactItem {
   id: ReleasePlatformId;
-  platform: 'android' | 'windows';
+  platform: 'android' | 'windows' | 'macos';
   title: string;
   archLabel: string;
   kind: ReleaseArtifactKind;
@@ -93,7 +93,6 @@ export function resolveSafeReleasePath(
     !SAFE_RELEASE_FILENAME.test(filename) ||
     filename.includes('..') ||
     filename === 'manifest.json' ||
-    /android[-_]studio\.zip$/i.test(filename) ||
     /android[-_]project\.tar\.gz$/i.test(filename)
   ) {
     return null;
@@ -124,6 +123,12 @@ export function buildReleaseCatalog(
     manifest
   );
 
+  const androidStudioZip = findFirstMatch(
+    releasesDir,
+    [/^ClassMesh-P2P-.*-Android-Studio\.zip$/i, /android[-_]studio\.zip$/i],
+    manifest
+  );
+
   const winX64 = findFirstMatch(
     releasesDir,
     [/^ClassMesh-P2P-.*-win-x64(?:-Setup)?\.exe$/i, /^ClassMesh-P2P-.*-win-x64\.zip$/i],
@@ -134,39 +139,63 @@ export function buildReleaseCatalog(
     [/^ClassMesh-P2P-.*-win-arm64(?:-Setup)?\.exe$/i, /^ClassMesh-P2P-.*-win-arm64\.zip$/i],
     manifest
   );
+  const macArm64 = findFirstMatch(
+    releasesDir,
+    [/^ClassMesh-P2P-.*-mac-arm64\.dmg$/i, /^ClassMesh-P2P-.*-mac-arm64\.tar\.gz$/i],
+    manifest
+  );
 
   const toUrl = (match: { filename: string } | null) =>
     match ? `/api/releases/download/${encodeURIComponent(match.filename)}` : null;
+
+  const androidMatch = androidApk ?? androidStudioZip;
+  const androidKind: ReleaseArtifactKind = androidApk
+    ? 'binary'
+    : androidStudioZip
+      ? 'android_studio'
+      : 'unavailable';
 
   const items: ReleaseArtifactItem[] = [
     {
       id: 'android',
       platform: 'android',
       title: androidApk
-        ? 'Android (APK prêt à installer)'
-        : 'Android — Application Mobile (Test Google Play)',
+        ? 'Android — Application Mobile (.apk)'
+        : androidStudioZip
+          ? 'Android Studio — Projet Mobile complet (.zip)'
+          : 'Android Studio — Projet Mobile (.zip) · Compilation requise',
       archLabel: androidApk
         ? 'APK universel hors-ligne'
-        : 'Android 8+ · Phase de test Google Play',
-      kind: androidApk ? 'binary' : 'unavailable',
-      filename: androidApk?.filename ?? null,
-      downloadUrl: toUrl(androidApk),
-      sizeBytes: androidApk?.sizeBytes ?? null,
-      sha256: androidApk?.sha256 ?? null,
+        : androidStudioZip
+          ? 'Android 8+ · Projet autonome prêt à compiler (APK & Play Store AAB)'
+          : 'Android 8+ · Archive Android Studio non générée',
+      kind: androidKind,
+      filename: androidMatch?.filename ?? null,
+      downloadUrl: toUrl(androidMatch),
+      sizeBytes: androidMatch?.sizeBytes ?? null,
+      sha256: androidMatch?.sha256 ?? null,
       offlineCapable: true,
       canHostHub: false,
       summary: androidApk
         ? 'Fichier APK compilé prêt à transférer et installer directement sur vos téléphones Android.'
-        : 'L’application mobile Android est disponible via le programme de test Google Play.',
+        : androidStudioZip
+          ? 'Projet Android Studio complet et autonome (Capacitor + plugins Wi-Fi éphémère & Relais local inclus) pour compiler votre APK ou AAB en un clic.'
+          : 'L’archive du projet Android Studio (.zip) n’est pas encore générée dans releases/. Exécutez « npm run build:android-studio » pour la créer.',
       installSteps: androidApk
         ? [
             'Transférez le fichier .apk sur vos téléphones Android puis ouvrez-le pour l’installer.',
             'Connectez-vous au Wi-Fi du Hub local pour récupérer les fichiers hors-ligne.',
           ]
-        : [
-            'Si vous n’êtes pas encore inscrit comme testeur, renseignez votre email dans le formulaire d’inscription.',
-            'Ouvrez ensuite le lien Google Play Test pour installer ClassMesh P2P sur Android.',
-          ],
+        : androidStudioZip
+          ? [
+              'Téléchargez et décompressez le fichier .zip, puis ouvrez le dossier « ClassMesh-P2P-Android-Studio » dans Android Studio.',
+              'Menu Build → Build APK(s) ou Generate Signed App Bundle (AAB) sans aucune installation npm requise.',
+            ]
+          : [
+              'Exécutez « npm run build:android-studio » pour générer l’archive ClassMesh-P2P-1.0.0-Android-Studio.zip dans releases/.',
+              'Vous pouvez aussi installer l’application mobile en accès anticipé via Google Play.',
+            ],
+      buildCommand: 'npm run build:android-studio',
     },
   ];
 
@@ -247,6 +276,48 @@ export function buildReleaseCatalog(
           'Ou renseignez VITE_WINDOWS_ARM64_URL vers votre fichier .exe publié sur GitHub Releases.',
         ],
     buildCommand: 'npm run build:windows',
+  });
+
+  const isMacDmg = Boolean(macArm64?.filename.toLowerCase().endsWith('.dmg'));
+  items.push({
+    id: 'mac-arm64',
+    platform: 'macos',
+    title: 'macOS — Apple Silicon (M1 / M2 / M3 / M4 / M5)',
+    archLabel: macArm64
+      ? isMacDmg
+        ? 'Apple Silicon (arm64) · Installateur natif (.dmg)'
+        : 'Apple Silicon (arm64) · Bundle .app (.tar.gz) — .dmg compilable sur Mac'
+      : 'Apple Silicon (arm64) · Installateur (.dmg) — Compilation requise',
+    kind: macArm64 ? 'binary' : 'unavailable',
+    filename: macArm64?.filename ?? null,
+    downloadUrl: toUrl(macArm64),
+    sizeBytes: macArm64?.sizeBytes ?? null,
+    sha256: macArm64?.sha256 ?? null,
+    offlineCapable: true,
+    canHostHub: true,
+    summary: macArm64
+      ? isMacDmg
+        ? 'Installateur macOS natif (.dmg) pour MacBook Air/Pro M1 à M5 avec serveur Hub hors-ligne intégré et autorisation Réseau local (macOS 15/26).'
+        : 'Archive macOS Apple Silicon (M1 à M5) contenant « ClassMesh P2P.app » avec autorisation Réseau local (macOS 15/26). Un .dmg natif nécessite macOS (hdiutil) et se génère via « npm run build:mac:dmg ».'
+      : 'L’archive macOS Apple Silicon (M1–M5) n’est pas encore présente dans releases/. Générez-la avec « npm run build:mac:dmg » (vrai .dmg sur macOS, .tar.gz vérifié sur Linux).',
+    installSteps: macArm64
+      ? isMacDmg
+        ? [
+            'Ouvrez le fichier .dmg puis glissez « ClassMesh P2P.app » dans Applications.',
+            'Au premier lancement (app non signée Apple), exécutez la commande Terminal ci-dessous.',
+            'Autorisez ClassMesh dans Réglages Système → Confidentialité et sécurité → Réseau local.',
+          ]
+        : [
+            'Décompressez l’archive .tar.gz puis glissez « ClassMesh P2P.app » dans /Applications.',
+            'Exécutez la commande Terminal ci-dessous pour lever la quarantaine macOS (app non signée).',
+            'Activez ClassMesh dans Réglages Système → Confidentialité et sécurité → Réseau local.',
+          ]
+      : [
+          'Sur macOS (M1–M5) : exécutez « npm run build:mac:dmg » pour générer un .dmg natif.',
+          'Ou renseignez VITE_MACOS_ARM64_URL vers votre .dmg publié sur GitHub Releases.',
+        ],
+    firstLaunchCommand: 'xattr -cr "/Applications/ClassMesh P2P.app"',
+    buildCommand: 'npm run build:mac:dmg',
   });
 
   return {

@@ -82,8 +82,15 @@ export function isTransferRelayReady(
   return file.size > 0;
 }
 
+export type RelayNetworkMode = 'same_wifi' | 'ephemeral_wifi';
+
 export function buildRelayHubName(studentName: string, wave = 2): string {
   const clean = studentName.trim().slice(0, 28) || 'Élève';
   const clampedWave = Math.max(2, Math.min(5, Math.round(wave)));
   return `Relais Vague ${clampedWave} — ${clean}`;
 }
+
+export function requiresHotspotCreationForRelay(mode: RelayNetworkMode): boolean {
+  return mode === 'ephemeral_wifi';
+}
+

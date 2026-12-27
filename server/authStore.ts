@@ -4,10 +4,17 @@ import type { HubLockStatus, TargetOS, UserRole } from '../src/types/mesh.ts';
 export interface AuthSessionRecord {
   token: string;
   peerId: string;
+  deviceId?: string;
   role: UserRole;
   displayName: string;
   os: TargetOS;
   createdAt: number;
+}
+
+function sanitizeDeviceId(raw?: string): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+  return cleaned.length >= 6 ? cleaned : undefined;
 }
 
 export interface ActiveHostRecord {
@@ -111,7 +118,8 @@ export class AuthStore {
     displayName: string,
     os: TargetOS,
     openAccess = true,
-    relayOptions?: { isRelay?: boolean; relayWave?: number; relayOriginHub?: string }
+    relayOptions?: { isRelay?: boolean; relayWave?: number; relayOriginHub?: string },
+    deviceId?: string
   ): { ok: true; session: AuthSessionRecord } | { ok: false; activeHostName: string } {
     if (this.activeHost !== null) {
       return { ok: false, activeHostName: this.activeHost.displayName };
@@ -131,6 +139,7 @@ export class AuthStore {
     const record: AuthSessionRecord = {
       token,
       peerId: `host-${crypto.randomBytes(6).toString('hex')}`,
+      deviceId: sanitizeDeviceId(deviceId),
       role: 'host',
       displayName: cleanName,
       os,
@@ -178,7 +187,8 @@ export class AuthStore {
    */
   authenticateOpenAccess(
     displayName: string,
-    os: TargetOS
+    os: TargetOS,
+    deviceId?: string
   ): { ok: true; session: AuthSessionRecord } | { ok: false; reason: 'no_host' | 'pin_required' } {
     if (!this.activeHost) {
       return { ok: false, reason: 'no_host' };
@@ -194,6 +204,7 @@ export class AuthStore {
     const record: AuthSessionRecord = {
       token,
       peerId: `stu-${crypto.randomBytes(6).toString('hex')}`,
+      deviceId: sanitizeDeviceId(deviceId),
       role: 'student',
       displayName: cleanName,
       os,
@@ -207,7 +218,8 @@ export class AuthStore {
   authenticateWithPin(
     pin: string,
     displayName: string,
-    os: TargetOS
+    os: TargetOS,
+    deviceId?: string
   ): { ok: true; session: AuthSessionRecord } | { ok: false; reason: 'no_host' | 'invalid_pin' } {
     if (!this.activeHost) {
       return { ok: false, reason: 'no_host' };
@@ -234,6 +246,7 @@ export class AuthStore {
     const record: AuthSessionRecord = {
       token,
       peerId: `${role === 'teacher' ? 'prof' : 'stu'}-${crypto.randomBytes(6).toString('hex')}`,
+      deviceId: sanitizeDeviceId(deviceId),
       role,
       displayName: cleanName,
       os,
@@ -282,6 +295,7 @@ export class AuthStore {
     const nextRecord: AuthSessionRecord = {
       token: nextToken,
       peerId: `prof-${crypto.randomBytes(6).toString('hex')}`,
+      deviceId: existing.deviceId,
       role: 'teacher',
       displayName: nextDisplayName,
       os: existing.os,

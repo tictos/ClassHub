@@ -246,14 +246,14 @@ export async function probeHubReachability(
         return 'http_relay';
       }
       if (res.status === 404) {
-        // Likely an Android LocalRelayServer (port 8088) that serves `/` HTML instead of `/api/hub/status`
+        // Likely an Android LocalRelayServer (port 33455) that serves `/` HTML instead of `/api/hub/status`
         return 'http_relay';
       }
     } finally {
       clearTimeout(timer);
     }
   } catch {
-    // Try direct root probe (no-cors fallback handles Android Relay HTTP server on port 8088)
+    // Try direct root probe (no-cors fallback handles Android Relay HTTP server on port 33455)
   }
 
   try {

@@ -3,8 +3,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type {
-  DropboxState,
-  HomeworkSubmission,
   ResourceCategory,
   SharedFileMeta,
   TargetOS,
@@ -15,12 +13,15 @@ const ENV_MAX_GB = Number.parseFloat(process.env.CLASSMESH_MAX_STORAGE_GB || '')
 export const MAX_STORAGE_BYTES =
   Number.isFinite(ENV_MAX_GB) && ENV_MAX_GB >= 1
     ? Math.round(ENV_MAX_GB * 1024 * 1024 * 1024)
-    : 50 * 1024 * 1024 * 1024; // 50 Go default temporary classroom quota
+    : Number.POSITIVE_INFINITY; // Aucune limite artificielle (supporte même >= 1 To, borné uniquement par le disque libre)
 export const MAX_SINGLE_FILE_BYTES = MAX_STORAGE_BYTES;
-export const UPLOAD_CHUNK_BYTES = 16 * 1024 * 1024; // 16 Mo chunks for multi-GB streaming uploads
+export const UPLOAD_CHUNK_BYTES = 16 * 1024 * 1024; // 16 Mo chunks for multi-GB / TB streaming uploads
 const DISK_SAFETY_RESERVE_BYTES = 512 * 1024 * 1024; // Keep at least 512 Mo free on Host OS disk
 
 function formatSizeFr(bytes: number): string {
+  if (bytes >= 1024 * 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024 * 1024 * 1024)).toFixed(2).replace('.', ',')} To`;
+  }
   if (bytes >= 1024 * 1024 * 1024) {
     return `${(bytes / (1024 * 1024 * 1024)).toFixed(1).replace('.', ',')} Go`;
   }
@@ -56,11 +57,6 @@ interface StoredFileRecord {
   diskPath: string;
 }
 
-interface StoredHomeworkRecord {
-  meta: HomeworkSubmission;
-  diskPath: string;
-}
-
 interface ChunkedUploadSession {
   uploadId: string;
   ownerPeerId: string;
@@ -80,32 +76,32 @@ export class FileStore {
   readonly baseDir: string;
   readonly incomingDir: string;
   readonly filesDir: string;
-  readonly homeworkDir: string;
 
   private files = new Map<string, StoredFileRecord>();
-  private submissions = new Map<string, StoredHomeworkRecord>();
   private activeUploads = new Map<string, ChunkedUploadSession>();
-  private dropbox: DropboxState = {
-    isOpen: false,
-    title: 'TP — Compte-rendu Réseaux Locaux',
-    instructions: 'Déposez votre archive ou PDF nommé Nom_Prenom_TP.pdf avant la fin du cours.',
-    submissionsCount: 0,
-  };
+  private customDiskFreeProvider?: () => number | null;
+  private customMaxStorageBytes?: number;
 
-  constructor(customBaseDir?: string) {
+  constructor(
+    customBaseDir?: string,
+    options?: {
+      getAvailableDiskBytes?: () => number | null;
+      maxStorageBytes?: number;
+    }
+  ) {
     this.baseDir = path.resolve(
       customBaseDir || process.env.CLASSMESH_STORAGE_DIR || path.join(os.tmpdir(), 'classmesh-p2p-session')
     );
+    this.customDiskFreeProvider = options?.getAvailableDiskBytes;
+    this.customMaxStorageBytes = options?.maxStorageBytes;
     this.incomingDir = path.join(this.baseDir, 'incoming');
     this.filesDir = path.join(this.baseDir, 'resources');
-    this.homeworkDir = path.join(this.baseDir, 'homework');
     this.ensureDirectories();
   }
 
   private ensureDirectories(): void {
     fs.mkdirSync(this.incomingDir, { recursive: true });
     fs.mkdirSync(this.filesDir, { recursive: true });
-    fs.mkdirSync(this.homeworkDir, { recursive: true });
   }
 
   private assertConfined(targetPath: string, rootDir: string): string {
@@ -317,7 +313,16 @@ export class FileStore {
     });
   }
 
+  private getConfiguredMaxStorageBytes(): number {
+    return typeof this.customMaxStorageBytes === 'number'
+      ? this.customMaxStorageBytes
+      : MAX_STORAGE_BYTES;
+  }
+
   getAvailableDiskBytes(): number | null {
+    if (this.customDiskFreeProvider) {
+      return this.customDiskFreeProvider();
+    }
     try {
       const stats = fs.statfsSync(this.baseDir);
       const free = Number(stats.bavail) * Number(stats.bsize);
@@ -330,11 +335,14 @@ export class FileStore {
   getEffectiveStorageLimitBytes(): number {
     const used = this.getDiskUsedBytes();
     const free = this.getAvailableDiskBytes();
+    const configuredMax = this.getConfiguredMaxStorageBytes();
     if (free === null) {
-      return MAX_STORAGE_BYTES;
+      return Number.isFinite(configuredMax) ? configuredMax : 0;
     }
     const usableOnDisk = Math.max(used, used + Math.max(0, free - DISK_SAFETY_RESERVE_BYTES));
-    return Math.min(MAX_STORAGE_BYTES, usableOnDisk);
+    return Number.isFinite(configuredMax)
+      ? Math.min(configuredMax, usableOnDisk)
+      : usableOnDisk;
   }
 
   private getInFlightReservedBytes(): number {
@@ -349,28 +357,30 @@ export class FileStore {
     if (!Number.isFinite(incomingSize) || incomingSize < 0) {
       return { ok: false, status: 400, error: 'Taille de fichier invalide.' };
     }
-    if (incomingSize > MAX_SINGLE_FILE_BYTES) {
+
+    const configuredMax = this.getConfiguredMaxStorageBytes();
+    if (Number.isFinite(configuredMax) && incomingSize > configuredMax) {
       return {
         ok: false,
         status: 413,
-        error: `Fichier trop volumineux (${formatSizeFr(incomingSize)}). La limite par session est de ${formatSizeFr(MAX_SINGLE_FILE_BYTES)}.`,
+        error: `Fichier trop volumineux (${formatSizeFr(incomingSize)}). La limite configurée par session est de ${formatSizeFr(configuredMax)}.`,
       };
     }
 
     const used = this.getDiskUsedBytes();
     const reserved = this.getInFlightReservedBytes();
-    if (used + reserved + incomingSize > MAX_STORAGE_BYTES) {
-      const remaining = Math.max(0, MAX_STORAGE_BYTES - used - reserved);
+    if (Number.isFinite(configuredMax) && used + reserved + incomingSize > configuredMax) {
+      const remaining = Math.max(0, configuredMax - used - reserved);
       return {
         ok: false,
         status: 413,
-        error: `Quota temporaire de session atteint (${formatSizeFr(remaining)} disponibles sur ${formatSizeFr(MAX_STORAGE_BYTES)}). Retirez d’anciens fichiers avant d’ajouter celui-ci.`,
+        error: `Quota temporaire de session atteint (${formatSizeFr(remaining)} disponibles sur ${formatSizeFr(configuredMax)}). Retirez d’anciens fichiers avant d’ajouter celui-ci.`,
       };
     }
 
     const freeDisk = this.getAvailableDiskBytes();
-    if (freeDisk !== null && incomingSize + DISK_SAFETY_RESERVE_BYTES > freeDisk) {
-      const usableFree = Math.max(0, freeDisk - DISK_SAFETY_RESERVE_BYTES);
+    if (freeDisk !== null && reserved + incomingSize + DISK_SAFETY_RESERVE_BYTES > freeDisk) {
+      const usableFree = Math.max(0, freeDisk - reserved - DISK_SAFETY_RESERVE_BYTES);
       return {
         ok: false,
         status: 507,
@@ -589,71 +599,10 @@ export class FileStore {
     return true;
   }
 
-  getDropboxState(): DropboxState {
-    return {
-      ...this.dropbox,
-      submissionsCount: this.submissions.size,
-    };
-  }
-
-  updateDropbox(patch: Partial<Pick<DropboxState, 'isOpen' | 'title' | 'instructions'>>): DropboxState {
-    if (typeof patch.isOpen === 'boolean') {
-      this.dropbox.isOpen = patch.isOpen;
-    }
-    if (typeof patch.title === 'string' && patch.title.trim()) {
-      this.dropbox.title = patch.title.trim().slice(0, 120);
-    }
-    if (typeof patch.instructions === 'string') {
-      this.dropbox.instructions = patch.instructions.trim().slice(0, 320);
-    }
-    return this.getDropboxState();
-  }
-
-  registerHomeworkSubmission(input: {
-    tempFilePath: string;
-    originalName: string;
-    size: number;
-    studentName: string;
-    note: string;
-  }): HomeworkSubmission {
-    const id = crypto.randomUUID();
-    const safeName = sanitizeDownloadFilename(input.originalName);
-    const destPath = this.assertConfined(path.join(this.homeworkDir, `${id}.bin`), this.homeworkDir);
-    fs.renameSync(input.tempFilePath, destPath);
-
-    const meta: HomeworkSubmission = {
-      id,
-      studentName: input.studentName.trim().slice(0, 60) || 'Étudiant',
-      fileName: safeName,
-      size: input.size,
-      submittedAt: new Date().toISOString(),
-      note: input.note.trim().slice(0, 200),
-    };
-    this.submissions.set(id, { meta, diskPath: destPath });
-    return meta;
-  }
-
-  listSubmissions(): HomeworkSubmission[] {
-    return Array.from(this.submissions.values())
-      .map((s) => s.meta)
-      .sort((a, b) => b.submittedAt.localeCompare(a.submittedAt));
-  }
-
-  getSubmissionRecord(id: string): StoredHomeworkRecord | undefined {
-    const rec = this.submissions.get(id);
-    if (!rec) return undefined;
-    this.assertConfined(rec.diskPath, this.homeworkDir);
-    if (!fs.existsSync(rec.diskPath)) return undefined;
-    return rec;
-  }
-
   getDiskUsedBytes(): number {
     let total = 0;
     for (const rec of this.files.values()) {
       total += rec.meta.size;
-    }
-    for (const sub of this.submissions.values()) {
-      total += sub.meta.size;
     }
     return total;
   }
@@ -662,14 +611,6 @@ export class FileStore {
     for (const rec of this.files.values()) {
       try {
         const safePath = this.assertConfined(rec.diskPath, this.filesDir);
-        if (fs.existsSync(safePath)) fs.unlinkSync(safePath);
-      } catch {
-        // continue
-      }
-    }
-    for (const sub of this.submissions.values()) {
-      try {
-        const safePath = this.assertConfined(sub.diskPath, this.homeworkDir);
         if (fs.existsSync(safePath)) fs.unlinkSync(safePath);
       } catch {
         // continue
@@ -687,8 +628,5 @@ export class FileStore {
       // ignore cleanup errors on incomingDir
     }
     this.files.clear();
-    this.submissions.clear();
-    this.dropbox.isOpen = false;
-    this.dropbox.submissionsCount = 0;
   }
 }

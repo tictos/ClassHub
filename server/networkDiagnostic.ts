@@ -39,7 +39,7 @@ export function isLinkLocalIPv4(ip: string): boolean {
  */
 export function isVirtualInterfaceName(name: string): boolean {
   const lower = name.toLowerCase();
-  if (lower === 'bridge100') return false; // macOS Internet Sharing SoftAP
+  if (lower === 'bridge100' || lower === 'bridge101') return false; // macOS Internet Sharing SoftAP
   return (
     lower.startsWith('docker') ||
     lower.startsWith('veth') ||
@@ -136,6 +136,7 @@ export function classifyInterface(
     lower.includes('swlan') ||
     lower.startsWith('p2p') ||
     lower === 'bridge100' ||
+    lower === 'bridge101' ||
     lower.includes('bridge') ||
     lower.includes('local area connection*') ||
     lower.includes('connexion au réseau local*') ||
@@ -276,7 +277,9 @@ export function buildNetworkDiagnosticSummary(
   if (!hasReachableLan) {
     headline = 'Aucun réseau Wi-Fi / LAN actif détecté (mode local uniquement)';
     recommendation =
-      'Cet ordinateur n’a pas encore d’adresse réseau locale (192.168.x.x / 10.x.x.x). Activez un Point d’accès (sur ce PC ou sur un smartphone même sans données mobiles / sans internet) ou branchez un routeur de poche, puis actualisez le réseau.';
+      platform === 'darwin'
+        ? 'Sur MacBook Pro (M1–M5), macOS ne crée pas de Wi-Fi autonome sans câble/partage USB. Connectez le Mac et la classe au point d’accès d’un téléphone (données mobiles coupées possible), à un routeur de poche, ou activez Partage Internet depuis Ethernet/USB, puis vérifiez Confidentialité et sécurité → Réseau local.'
+        : 'Cet ordinateur n’a pas encore d’adresse réseau locale (192.168.x.x / 10.x.x.x). Activez un Point d’accès (sur ce PC ou sur un smartphone même sans données mobiles / sans internet) ou branchez un routeur de poche, puis actualisez le réseau.';
   } else if (apIsolationRisk) {
     headline = 'Réseau partagé d’établissement / routeur détecté (10.x / 172.x)';
     recommendation =

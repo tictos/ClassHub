@@ -16,6 +16,13 @@ import android.os.Looper;
 
 import androidx.annotation.NonNull;
 
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
+import java.util.Collections;
+import java.util.Enumeration;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import com.getcapacitor.JSObject;
@@ -51,11 +58,52 @@ import com.getcapacitor.annotation.PermissionCallback;
 )
 public class LocalOnlyHotspotPlugin extends Plugin {
 
+    private static volatile boolean hotspotRunning = false;
+    private static final Set<String> preHotspotInterfaceIps = Collections.synchronizedSet(new HashSet<>());
+
     private WifiManager.LocalOnlyHotspotReservation activeReservation;
     private String currentSsid;
     private String currentPassword;
     private ConnectivityManager.NetworkCallback activeClientWifiCallback;
     private String connectedClientSsid;
+
+    static boolean isHotspotRunning() {
+        return hotspotRunning;
+    }
+
+    static boolean isNewlyCreatedHotspotInterfaceIp(String ifaceName, String ip) {
+        if (!hotspotRunning || ifaceName == null || ip == null) return false;
+        String key = ifaceName.toLowerCase(java.util.Locale.ROOT) + "|" + ip;
+        synchronized (preHotspotInterfaceIps) {
+            return !preHotspotInterfaceIps.contains(key);
+        }
+    }
+
+    private static void capturePreHotspotSnapshot() {
+        Set<String> snap = new HashSet<>();
+        try {
+            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                NetworkInterface iface = ifaces.nextElement();
+                if (!iface.isUp() || iface.isLoopback()) continue;
+                String name = iface.getName().toLowerCase(java.util.Locale.ROOT);
+                for (InetAddress addr : Collections.list(iface.getInetAddresses())) {
+                    if (addr instanceof Inet4Address && !addr.isLoopbackAddress()) {
+                        String ip = addr.getHostAddress();
+                        if (ip != null) {
+                            snap.add(name + "|" + ip);
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            // Best-effort snapshot
+        }
+        synchronized (preHotspotInterfaceIps) {
+            preHotspotInterfaceIps.clear();
+            preHotspotInterfaceIps.addAll(snap);
+        }
+    }
 
     private String requiredPermissionAlias() {
         return Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
@@ -116,6 +164,8 @@ public class LocalOnlyHotspotPlugin extends Plugin {
             return;
         }
 
+        capturePreHotspotSnapshot();
+
         try {
             wifiManager.startLocalOnlyHotspot(
                 new WifiManager.LocalOnlyHotspotCallback() {
@@ -123,6 +173,7 @@ public class LocalOnlyHotspotPlugin extends Plugin {
                     public void onStarted(WifiManager.LocalOnlyHotspotReservation reservation) {
                         super.onStarted(reservation);
                         activeReservation = reservation;
+                        hotspotRunning = true;
                         extractCredentials(reservation);
                         call.resolve(buildActivePayload());
                     }
@@ -332,6 +383,10 @@ public class LocalOnlyHotspotPlugin extends Plugin {
     }
 
     private synchronized void releaseReservation() {
+        hotspotRunning = false;
+        synchronized (preHotspotInterfaceIps) {
+            preHotspotInterfaceIps.clear();
+        }
         if (activeReservation != null) {
             try {
                 activeReservation.close();

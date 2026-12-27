@@ -13,6 +13,7 @@ import { buildRelayHubName, computeCascadeWavePlan } from '../src/utils/cascadeR
 import {
   ACTIVE_HTTP_LINK_TTL_MS,
   ACTIVE_LINK_TTL_MS,
+  computeDirectionalTopologyLayout,
   computeSwarmTopologyLayout,
   HUB_NODE_ID,
   shouldShowTopologyView,
@@ -232,4 +233,78 @@ test('shouldShowTopologyView restricts Topology strictly to non-mobile computer 
   assert.equal(shouldShowTopologyView({ isNativeApp: true, clientOs: 'android' }), false);
   assert.equal(shouldShowTopologyView({ isNativeApp: true, clientOs: 'windows' }), false);
 });
+
+test('computeDirectionalTopologyLayout builds left-to-right Hub/Peer flows, teacher publish arrows, and caps overflow cleanly', () => {
+  const now = 3_000_000;
+  const peers: PeerPresence[] = [
+    makePeer('host-0', 'Hub Salle B204', 'host'),
+    makePeer('t-1', 'Prof. Bernard', 'teacher'),
+    ...Array.from({ length: 7 }, (_, i) => makePeer(`s-${i + 1}`, `Appareil #${i + 1}`, 'student')),
+  ];
+  const activeLinks = [
+    { fromPeerId: HUB_NODE_ID, toPeerId: 's-1', fileId: 'f1', chunkIndex: 0, updatedAt: now - 300, transport: 'http' as const },
+    { fromPeerId: 's-1', toPeerId: 's-2', fileId: 'f1', chunkIndex: 1, updatedAt: now - 300, transport: 'p2p' as const },
+  ];
+
+  const layout = computeDirectionalTopologyLayout(peers, activeLinks, (os) => os.toUpperCase(), now, 6);
+  assert.equal(layout.hubLabel, 'Hub Salle B204');
+  assert.equal(layout.hasRemoteTeachers, true);
+  assert.equal(layout.peerCards.length, 6);
+  assert.equal(layout.overflowCount, 2); // 8 non-host peers - 6 visible
+  assert.equal(layout.broadcastPaths.length, 6);
+  assert.equal(layout.publishPaths.length, 1); // remote teacher -> Hub arrow
+  assert.equal(layout.publishPaths[0].fromPeerId, 't-1');
+  assert.equal(layout.publishPaths[0].toPeerId, HUB_NODE_ID);
+  assert.equal(layout.p2pPaths.length, 1);
+  assert.equal(layout.p2pPaths[0].active, true);
+});
+
+test('SwarmCoordinator.reconcileSleepingDuplicates removes stale sleeping ghost on quick reconnect without touching active peers', () => {
+  const swarm = new SwarmCoordinator();
+  swarm.registerPeer({
+    peerId: 'old-peer',
+    displayName: 'Camille',
+    role: 'student',
+    os: 'android',
+    webrtcCapable: true,
+    deviceId: 'dev-1',
+  });
+  swarm.recordHostTransfer('old-peer', 1024, 'f1', 0);
+
+  swarm.registerPeer({
+    peerId: 'active-twin',
+    displayName: 'Camille',
+    role: 'student',
+    os: 'android',
+    webrtcCapable: true,
+    deviceId: 'dev-1',
+  });
+
+  swarm.registerPeer({
+    peerId: 'other-sleeping',
+    displayName: 'Lucas',
+    role: 'student',
+    os: 'windows',
+    webrtcCapable: true,
+    deviceId: 'dev-2',
+  });
+
+  swarm.markPeerSleeping('old-peer');
+  swarm.markPeerSleeping('other-sleeping');
+
+  const removedIds = swarm.reconcileSleepingDuplicates({
+    peerId: 'new-peer',
+    displayName: 'Camille',
+    role: 'student',
+    os: 'android',
+    deviceId: 'dev-1',
+  });
+
+  assert.deepEqual(removedIds, ['old-peer']);
+  assert.equal(swarm.getPeer('old-peer'), undefined);
+  assert.equal(swarm.getPeer('active-twin')?.connectionState, 'active');
+  assert.equal(swarm.getPeer('other-sleeping')?.connectionState, 'sleeping');
+  assert.equal(swarm.getTelemetry(0, 1000).activeLinks.length, 0);
+});
+
 

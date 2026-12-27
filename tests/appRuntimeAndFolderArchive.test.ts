@@ -133,3 +133,55 @@ with zipfile.ZipFile(sys.argv[1], 'r') as zf:
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('buildStoreZipBlob emits valid PKWARE ZIP64 structures for folders > 4 Go and formatBytes supports 1 To+', async () => {
+  const { formatBytes } = await import('../src/utils/formatters.ts');
+  assert.equal(formatBytes(1024 ** 4), '1,0 To');
+
+  const entries = [
+    {
+      relativePath: 'Gros_Projet/vidéo_cours.mp4',
+      blob: new Blob(['ZIP64-PAYLOAD-CHECK-1'], { type: 'application/octet-stream' }),
+      lastModified: Date.UTC(2026, 4, 12, 10, 0, 0),
+    },
+    {
+      relativePath: 'Gros_Projet/iso/image.bin',
+      blob: new Blob(['ZIP64-PAYLOAD-CHECK-2'], { type: 'application/octet-stream' }),
+      lastModified: Date.UTC(2026, 4, 12, 10, 5, 0),
+    },
+  ];
+
+  const zip64Blob = await buildStoreZipBlob(entries, { forceZip64: true });
+  const buf = Buffer.from(await zip64Blob.arrayBuffer());
+
+  // Verify ZIP64 EOCD (0x06064b50) and ZIP64 Locator (0x07064b50) signatures are present
+  assert.ok(buf.includes(Buffer.from([0x50, 0x4b, 0x06, 0x06])), 'ZIP64 EOCD missing');
+  assert.ok(buf.includes(Buffer.from([0x50, 0x4b, 0x06, 0x07])), 'ZIP64 Locator missing');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'classmesh-zip64-test-'));
+  const zipPath = path.join(tmpDir, 'Gros_Projet_ZIP64.zip');
+  try {
+    fs.writeFileSync(zipPath, buf);
+    const verifiedJson = execFileSync(
+      'python3',
+      [
+        '-c',
+        `
+import json, sys, zipfile
+with zipfile.ZipFile(sys.argv[1], 'r') as zf:
+    bad = zf.testzip()
+    assert bad is None, f"CRC mismatch on {bad}"
+    out = {name: zf.read(name).decode('utf-8') for name in zf.namelist()}
+    print(json.dumps(out, ensure_ascii=False))
+`,
+        zipPath,
+      ],
+      { encoding: 'utf8' }
+    );
+    const extracted = JSON.parse(verifiedJson) as Record<string, string>;
+    assert.equal(extracted['Gros_Projet/vidéo_cours.mp4'], 'ZIP64-PAYLOAD-CHECK-1');
+    assert.equal(extracted['Gros_Projet/iso/image.bin'], 'ZIP64-PAYLOAD-CHECK-2');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

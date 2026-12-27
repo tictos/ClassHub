@@ -1,19 +1,13 @@
 package org.classmesh.p2p;
 
-import android.app.DownloadManager;
 import android.content.Context;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
-import android.net.Uri;
 import android.os.Bundle;
-import android.os.Environment;
-import android.webkit.CookieManager;
 import android.webkit.DownloadListener;
-import android.webkit.URLUtil;
 import android.webkit.WebView;
-import android.widget.Toast;
 
 import androidx.annotation.NonNull;
 
@@ -23,12 +17,17 @@ public class MainActivity extends BridgeActivity {
 
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback wifiNetworkCallback;
-    private volatile Network boundWifiNetwork;
+    private static volatile Network boundWifiNetwork;
+
+    static Network getBoundWifiNetwork() {
+        return boundWifiNetwork;
+    }
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(LocalOnlyHotspotPlugin.class);
         registerPlugin(LocalRelayServerPlugin.class);
+        registerPlugin(NativeDownloadPlugin.class);
         super.onCreate(savedInstanceState);
 
         registerOfflineWifiBinding();
@@ -47,43 +46,14 @@ public class MainActivity extends BridgeActivity {
                     if (url == null || (!url.startsWith("http://") && !url.startsWith("https://"))) {
                         return;
                     }
-                    try {
-                        DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
-                        String fileName = URLUtil.guessFileName(url, contentDisposition, mimetype);
-                        String cookies = CookieManager.getInstance().getCookie(url);
-                        if (cookies != null) {
-                            request.addRequestHeader("Cookie", cookies);
-                        }
-                        if (userAgent != null) {
-                            request.addRequestHeader("User-Agent", userAgent);
-                        }
-                        request.setTitle(fileName);
-                        request.setDescription("Téléchargement local ClassMesh P2P");
-                        request.setMimeType(mimetype);
-                        request.setNotificationVisibility(
-                                DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
-                        );
-                        request.setDestinationInExternalPublicDir(
-                                Environment.DIRECTORY_DOWNLOADS,
-                                fileName
-                        );
-
-                        DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
-                        if (dm != null) {
-                            dm.enqueue(request);
-                            Toast.makeText(
-                                    MainActivity.this,
-                                    "Téléchargement démarré : " + fileName,
-                                    Toast.LENGTH_SHORT
-                            ).show();
-                        }
-                    } catch (Exception e) {
-                        Toast.makeText(
-                                MainActivity.this,
-                                "Impossible de démarrer le téléchargement.",
-                                Toast.LENGTH_SHORT
-                        ).show();
-                    }
+                    NativeDownloadPlugin.startBackgroundWebViewDownload(
+                            MainActivity.this,
+                            url,
+                            userAgent,
+                            contentDisposition,
+                            mimetype,
+                            contentLength
+                    );
                 }
             });
         }
