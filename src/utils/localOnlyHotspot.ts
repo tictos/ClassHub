@@ -1,6 +1,6 @@
 import { registerPlugin } from '@capacitor/core';
 import QRCode from 'qrcode';
-import { buildAndroidRelaySmartUrl } from './smartJoin.ts';
+import { buildMobileHubJoinUrl } from './mobileHub.ts';
 
 export interface LocalOnlyHotspotStatus {
   active: boolean;
@@ -84,17 +84,30 @@ export interface AndroidRelayFileEntry {
   name: string;
   size: number;
   sha256: string;
+  downloadsCount?: number;
 }
 
 export interface AndroidRelayServerStatus {
   running: boolean;
+  hubName?: string;
+  pinRequired?: boolean;
   ip: string;
   ipPending?: boolean;
   port: number;
   url: string;
   candidateUrls?: string[];
   filesCount: number;
+  connectedClientsCount?: number;
+  totalDownloads?: number;
+  totalBytesServed?: number;
   files: AndroidRelayFileEntry[];
+}
+
+export interface AndroidHubOptions {
+  hubName?: string;
+  pin?: string | null;
+  ssid?: string | null;
+  password?: string | null;
 }
 
 interface LocalRelayServerNativePlugin {
@@ -113,7 +126,9 @@ interface LocalRelayServerNativePlugin {
   }): Promise<{ id: string; name: string; size: number; sha256: string; stagedCount: number }>;
   pickAndStageFiles(): Promise<AndroidRelayServerStatus>;
   removeFile(opts: { id: string }): Promise<AndroidRelayServerStatus>;
-  startServer(opts?: { port?: number }): Promise<AndroidRelayServerStatus>;
+  clearFiles(): Promise<AndroidRelayServerStatus>;
+  configureHub(opts: { hubName?: string; pin?: string | null }): Promise<AndroidRelayServerStatus>;
+  startServer(opts?: { port?: number; hubName?: string; pin?: string | null }): Promise<AndroidRelayServerStatus>;
   stopServer(): Promise<AndroidRelayServerStatus>;
   getStatus(): Promise<AndroidRelayServerStatus>;
 }
@@ -152,25 +167,62 @@ export async function stageAndroidRelayUri(opts: {
   return LocalRelayServerNative.stageFromUri(opts);
 }
 
+function buildQrPayload(
+  url: string,
+  wifi?: { ssid?: string | null; password?: string | null; pin?: string | null }
+): string {
+  return buildMobileHubJoinUrl(url, wifi);
+}
+
 export async function startAndroidRelayServer(
   port = DEFAULT_ANDROID_RELAY_PORT,
-  wifi?: { ssid?: string | null; password?: string | null }
+  wifi?: { ssid?: string | null; password?: string | null; pin?: string | null },
+  hubMeta?: { hubName?: string; pin?: string | null }
 ): Promise<AndroidRelayServerStatus & { urlQrDataUrl: string | null }> {
-  const res = await LocalRelayServerNative.startServer({ port });
-  const qrPayload = res.url
-    ? buildAndroidRelaySmartUrl(res.url, wifi?.ssid, wifi?.password)
-    : '';
+  const res = await LocalRelayServerNative.startServer({
+    port,
+    ...(hubMeta?.hubName ? { hubName: hubMeta.hubName } : {}),
+    ...(hubMeta && 'pin' in hubMeta ? { pin: hubMeta.pin ?? '' } : {}),
+  });
+  const qrPayload = buildQrPayload(res.url, {
+    ssid: wifi?.ssid,
+    password: wifi?.password,
+    pin: hubMeta?.pin ?? wifi?.pin,
+  });
   const urlQrDataUrl = qrPayload ? await buildUrlQr(qrPayload) : null;
   return { ...res, urlQrDataUrl };
 }
 
 export async function getAndroidRelayServerStatus(
-  wifi?: { ssid?: string | null; password?: string | null }
+  wifi?: { ssid?: string | null; password?: string | null; pin?: string | null }
 ): Promise<AndroidRelayServerStatus & { urlQrDataUrl: string | null }> {
   const res = await LocalRelayServerNative.getStatus();
-  const qrPayload = res.url
-    ? buildAndroidRelaySmartUrl(res.url, wifi?.ssid, wifi?.password)
-    : '';
+  const qrPayload = buildQrPayload(res.url, wifi);
+  const urlQrDataUrl = qrPayload ? await buildUrlQr(qrPayload) : null;
+  return { ...res, urlQrDataUrl };
+}
+
+export async function configureAndroidMobileHub(
+  opts: AndroidHubOptions
+): Promise<AndroidRelayServerStatus & { urlQrDataUrl: string | null }> {
+  const res = await LocalRelayServerNative.configureHub({
+    ...(opts.hubName !== undefined ? { hubName: opts.hubName } : {}),
+    ...('pin' in opts ? { pin: opts.pin ?? '' } : {}),
+  });
+  const qrPayload = buildQrPayload(res.url, {
+    ssid: opts.ssid,
+    password: opts.password,
+    pin: opts.pin,
+  });
+  const urlQrDataUrl = qrPayload ? await buildUrlQr(qrPayload) : null;
+  return { ...res, urlQrDataUrl };
+}
+
+export async function clearAndroidRelayFiles(
+  wifi?: { ssid?: string | null; password?: string | null; pin?: string | null }
+): Promise<AndroidRelayServerStatus & { urlQrDataUrl: string | null }> {
+  const res = await LocalRelayServerNative.clearFiles();
+  const qrPayload = buildQrPayload(res.url, wifi);
   const urlQrDataUrl = qrPayload ? await buildUrlQr(qrPayload) : null;
   return { ...res, urlQrDataUrl };
 }
@@ -190,11 +242,16 @@ export function hasAndroidRelayStatusChanged(
   if (!prev || !next) return true;
   if (
     prev.running !== next.running ||
+    (prev.hubName ?? '') !== (next.hubName ?? '') ||
+    Boolean(prev.pinRequired) !== Boolean(next.pinRequired) ||
     prev.ip !== next.ip ||
     Boolean(prev.ipPending) !== Boolean(next.ipPending) ||
     prev.port !== next.port ||
     prev.url !== next.url ||
     prev.filesCount !== next.filesCount ||
+    (prev.connectedClientsCount ?? 0) !== (next.connectedClientsCount ?? 0) ||
+    (prev.totalDownloads ?? 0) !== (next.totalDownloads ?? 0) ||
+    (prev.totalBytesServed ?? 0) !== (next.totalBytesServed ?? 0) ||
     (prev.urlQrDataUrl ?? null) !== (next.urlQrDataUrl ?? null)
   ) {
     return true;
@@ -210,7 +267,8 @@ export function hasAndroidRelayStatusChanged(
     if (
       prevFiles[i].id !== nextFiles[i].id ||
       prevFiles[i].size !== nextFiles[i].size ||
-      prevFiles[i].sha256 !== nextFiles[i].sha256
+      prevFiles[i].sha256 !== nextFiles[i].sha256 ||
+      (prevFiles[i].downloadsCount ?? 0) !== (nextFiles[i].downloadsCount ?? 0)
     ) {
       return true;
     }
@@ -245,24 +303,20 @@ export function collectSecondaryRelayUrls(
 }
 
 export async function pickAndStageAndroidRelayFiles(
-  wifi?: { ssid?: string | null; password?: string | null }
+  wifi?: { ssid?: string | null; password?: string | null; pin?: string | null }
 ): Promise<AndroidRelayServerStatus & { urlQrDataUrl: string | null }> {
   const res = await LocalRelayServerNative.pickAndStageFiles();
-  const qrPayload = res.url
-    ? buildAndroidRelaySmartUrl(res.url, wifi?.ssid, wifi?.password)
-    : '';
+  const qrPayload = buildQrPayload(res.url, wifi);
   const urlQrDataUrl = qrPayload ? await buildUrlQr(qrPayload) : null;
   return { ...res, urlQrDataUrl };
 }
 
 export async function removeAndroidRelayFile(
   id: string,
-  wifi?: { ssid?: string | null; password?: string | null }
+  wifi?: { ssid?: string | null; password?: string | null; pin?: string | null }
 ): Promise<AndroidRelayServerStatus & { urlQrDataUrl: string | null }> {
   const res = await LocalRelayServerNative.removeFile({ id });
-  const qrPayload = res.url
-    ? buildAndroidRelaySmartUrl(res.url, wifi?.ssid, wifi?.password)
-    : '';
+  const qrPayload = buildQrPayload(res.url, wifi);
   const urlQrDataUrl = qrPayload ? await buildUrlQr(qrPayload) : null;
   return { ...res, urlQrDataUrl };
 }

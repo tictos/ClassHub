@@ -54,10 +54,12 @@ import java.util.Enumeration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -104,10 +106,16 @@ public class LocalRelayServerPlugin extends Plugin {
     }
 
     private final Map<String, RelayEntry> files = new ConcurrentHashMap<>();
+    private final Map<String, Integer> downloadsByFile = new ConcurrentHashMap<>();
+    private final Set<String> connectedClientIps = ConcurrentHashMap.newKeySet();
+    private final AtomicLong totalDownloads = new AtomicLong(0L);
+    private final AtomicLong totalBytesServed = new AtomicLong(0L);
     private final ExecutorService backgroundHasher = Executors.newSingleThreadExecutor();
     private volatile ServerSocket serverSocket;
     private volatile boolean running = false;
     private volatile int activePort = DEFAULT_PORT;
+    private volatile String hubName = "Hub Mobile ClassMesh";
+    private volatile String accessPin = "";
     private ExecutorService serverExecutor;
 
     private File getRelayCacheDir() {
@@ -667,6 +675,7 @@ public class LocalRelayServerPlugin extends Plugin {
         String id = call.getString("id", "");
         if (id != null && !id.isEmpty()) {
             RelayEntry removed = files.remove(id);
+            downloadsByFile.remove(id);
             if (removed != null && removed.diskFile != null && removed.diskFile.exists()) {
                 //noinspection ResultOfMethodCallIgnored
                 removed.diskFile.delete();
@@ -676,8 +685,52 @@ public class LocalRelayServerPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void configureHub(PluginCall call) {
+        String rawName = call.getString("hubName", null);
+        if (rawName != null) {
+            String cleaned = rawName.replaceAll("[\\r\\n]+", " ").trim();
+            hubName = cleaned.isEmpty()
+                ? "Hub Mobile ClassMesh"
+                : cleaned.substring(0, Math.min(cleaned.length(), 48));
+        }
+        if (call.hasOption("pin")) {
+            String rawPin = call.getString("pin", "");
+            String digits = rawPin == null ? "" : rawPin.replaceAll("[^0-9]", "");
+            accessPin = digits.length() >= 4 ? digits.substring(0, Math.min(digits.length(), 6)) : "";
+        }
+        call.resolve(buildStatusPayload());
+    }
+
+    @PluginMethod
+    public void clearFiles(PluginCall call) {
+        for (RelayEntry entry : files.values()) {
+            if (entry.diskFile != null && entry.diskFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                entry.diskFile.delete();
+            }
+        }
+        files.clear();
+        downloadsByFile.clear();
+        totalDownloads.set(0L);
+        totalBytesServed.set(0L);
+        call.resolve(buildStatusPayload());
+    }
+
+    @PluginMethod
     public void startServer(PluginCall call) {
         int requestedPort = call.getInt("port", DEFAULT_PORT);
+        String rawName = call.getString("hubName", null);
+        if (rawName != null) {
+            String cleaned = rawName.replaceAll("[\\r\\n]+", " ").trim();
+            if (!cleaned.isEmpty()) {
+                hubName = cleaned.substring(0, Math.min(cleaned.length(), 48));
+            }
+        }
+        if (call.hasOption("pin")) {
+            String rawPin = call.getString("pin", "");
+            String digits = rawPin == null ? "" : rawPin.replaceAll("[^0-9]", "");
+            accessPin = digits.length() >= 4 ? digits.substring(0, Math.min(digits.length(), 6)) : "";
+        }
         if (running && serverSocket != null && !serverSocket.isClosed()) {
             call.resolve(buildStatusPayload());
             return;
@@ -743,35 +796,68 @@ public class LocalRelayServerPlugin extends Plugin {
     }
 
     private JSObject buildStatusPayload() {
+        return buildStatusPayload(true);
+    }
+
+    private JSObject buildStatusPayload(boolean includeFiles) {
         List<String> candidates = detectCandidateLocalIps(getContext());
         String ip = candidates.isEmpty() ? "" : candidates.get(0);
         boolean ipPending = ip.isEmpty();
 
         JSObject res = new JSObject();
         res.put("running", running);
+        res.put("hubName", hubName);
+        res.put("pinRequired", accessPin != null && !accessPin.isEmpty());
         res.put("ip", ip);
         res.put("port", activePort);
         res.put("url", ipPending ? "" : ("http://" + ip + ":" + activePort));
         res.put("ipPending", ipPending);
+        res.put("connectedClientsCount", connectedClientIps.size());
+        res.put("totalDownloads", totalDownloads.get());
+        res.put("totalBytesServed", totalBytesServed.get());
 
         JSArray candidateUrls = new JSArray();
         for (String candIp : candidates) {
             candidateUrls.put("http://" + candIp + ":" + activePort);
         }
         res.put("candidateUrls", candidateUrls);
-        res.put("filesCount", files.size());
+        res.put("filesCount", includeFiles ? files.size() : 0);
 
         JSArray list = new JSArray();
-        for (RelayEntry entry : files.values()) {
-            JSObject item = new JSObject();
-            item.put("id", entry.id);
-            item.put("name", entry.name);
-            item.put("size", entry.size);
-            item.put("sha256", entry.sha256);
-            list.put(item);
+        if (includeFiles) {
+            for (RelayEntry entry : files.values()) {
+                JSObject item = new JSObject();
+                item.put("id", entry.id);
+                item.put("name", entry.name);
+                item.put("size", entry.size);
+                item.put("sha256", entry.sha256);
+                Integer count = downloadsByFile.get(entry.id);
+                item.put("downloadsCount", count != null ? count : 0);
+                list.put(item);
+            }
         }
         res.put("files", list);
         return res;
+    }
+
+    private static String extractQueryParam(String query, String key) {
+        if (query == null || query.isEmpty() || key == null) return "";
+        String[] pairs = query.split("&");
+        for (String pair : pairs) {
+            int eq = pair.indexOf('=');
+            if (eq <= 0) continue;
+            String k = Uri.decode(pair.substring(0, eq));
+            if (key.equals(k)) {
+                return Uri.decode(pair.substring(eq + 1));
+            }
+        }
+        return "";
+    }
+
+    private boolean isAuthorizedPin(String queryPin, String headerPin) {
+        if (accessPin == null || accessPin.isEmpty()) return true;
+        if (accessPin.equals(queryPin)) return true;
+        return accessPin.equals(headerPin);
     }
 
     private void handleClient(Socket socket) {
@@ -789,12 +875,17 @@ public class LocalRelayServerPlugin extends Plugin {
             String rawPath = parts[1];
             int qIdx = rawPath.indexOf('?');
             String path = qIdx >= 0 ? rawPath.substring(0, qIdx) : rawPath;
+            String query = qIdx >= 0 ? rawPath.substring(qIdx + 1) : "";
 
             String rangeHeader = null;
+            String pinHeader = "";
             String line;
             while ((line = reader.readLine()) != null && !line.isEmpty()) {
-                if (line.toLowerCase(java.util.Locale.ROOT).startsWith("range:")) {
+                String lower = line.toLowerCase(java.util.Locale.ROOT);
+                if (lower.startsWith("range:")) {
                     rangeHeader = line.substring(6).trim();
+                } else if (lower.startsWith("x-classmesh-pin:")) {
+                    pinHeader = line.substring(16).trim();
                 }
             }
 
@@ -802,6 +893,7 @@ public class LocalRelayServerPlugin extends Plugin {
                 String hdr = "HTTP/1.1 204 No Content\r\n"
                     + "Access-Control-Allow-Origin: *\r\n"
                     + "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n"
+                    + "Access-Control-Allow-Headers: Range, X-ClassMesh-Pin\r\n"
                     + "Connection: close\r\n\r\n";
                 out.write(hdr.getBytes(StandardCharsets.US_ASCII));
                 out.flush();
@@ -813,13 +905,27 @@ public class LocalRelayServerPlugin extends Plugin {
                 return;
             }
 
+            InetAddress remoteAddr = s.getInetAddress();
+            if (remoteAddr != null && !remoteAddr.isLoopbackAddress()) {
+                String clientIp = remoteAddr.getHostAddress();
+                if (clientIp != null && !clientIp.isEmpty()) {
+                    connectedClientIps.add(clientIp);
+                }
+            }
+
+            String queryPin = extractQueryParam(query, "pin");
+            boolean authorized = isAuthorizedPin(queryPin, pinHeader);
+
             if ("/api/relay/status".equals(path)) {
-                byte[] body = buildStatusPayload().toString().getBytes(StandardCharsets.UTF_8);
+                JSObject payload = buildStatusPayload(authorized);
+                payload.put("authorized", authorized);
+                byte[] body = payload.toString().getBytes(StandardCharsets.UTF_8);
                 String headers = "HTTP/1.1 200 OK\r\n"
                     + "Content-Type: application/json; charset=utf-8\r\n"
                     + "Access-Control-Allow-Origin: *\r\n"
                     + "Content-Length: " + body.length + "\r\n"
-                    + "Cache-Control: no-store\r\n"
+                    + "Cache-Control: no-store, no-cache, must-revalidate\r\n"
+                    + "Pragma: no-cache\r\n"
                     + "Connection: close\r\n\r\n";
                 out.write(headers.getBytes(StandardCharsets.US_ASCII));
                 if (!"HEAD".equalsIgnoreCase(method)) {
@@ -835,16 +941,27 @@ public class LocalRelayServerPlugin extends Plugin {
             }
 
             if (path.startsWith("/download/")) {
+                if (!authorized) {
+                    sendSimpleText(out, 401, "Unauthorized", "Code PIN requis pour télécharger ce fichier.");
+                    return;
+                }
                 String id = path.substring("/download/".length());
                 RelayEntry entry = files.get(id);
                 boolean missingDisk = entry == null
                     || (entry.diskFile != null && !entry.diskFile.exists())
                     || (entry.diskFile == null && entry.contentUri == null);
                 if (missingDisk) {
-                    sendSimpleText(out, 404, "Not Found", "Fichier introuvable sur ce Hub Relais.");
+                    sendSimpleText(out, 404, "Not Found", "Fichier introuvable sur ce Hub Mobile.");
                     return;
                 }
-                streamFileWithRange(out, entry, rangeHeader, "HEAD".equalsIgnoreCase(method));
+                long sentBytes = streamFileWithRange(out, entry, rangeHeader, "HEAD".equalsIgnoreCase(method));
+                if (!"HEAD".equalsIgnoreCase(method) && sentBytes > 0) {
+                    totalBytesServed.addAndGet(sentBytes);
+                    if (rangeHeader == null || rangeHeader.startsWith("bytes=0-")) {
+                        totalDownloads.incrementAndGet();
+                        downloadsByFile.merge(entry.id, 1, Integer::sum);
+                    }
+                }
                 return;
             }
 
@@ -855,59 +972,73 @@ public class LocalRelayServerPlugin extends Plugin {
     }
 
     private void sendLandingHtml(OutputStream out, boolean headOnly) throws IOException {
+        boolean pinLocked = accessPin != null && !accessPin.isEmpty();
         StringBuilder rows = new StringBuilder();
-        for (RelayEntry entry : files.values()) {
-            String sha = entry.sha256;
-            String metaSub = (sha != null && !sha.isEmpty())
-                ? formatBytes(entry.size) + " · SHA-256 : <code>" + escapeHtml(sha.substring(0, Math.min(12, sha.length()))) + "</code>"
-                : formatBytes(entry.size);
-            rows.append("<div style='background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:14px;margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;'>")
-                .append("<div><div style='font-weight:700;font-size:15px;color:#0f172a;word-break:break-all;'>")
-                .append(escapeHtml(entry.name))
-                .append("</div><div style='font-size:12px;color:#64748b;margin-top:4px;'>")
-                .append(metaSub)
-                .append("</div></div>")
-                .append("<a href='/download/")
-                .append(escapeHtml(entry.id))
-                .append("' style='background:#059669;color:#fff;text-decoration:none;padding:10px 16px;border-radius:8px;font-weight:700;font-size:13px;'>Télécharger</a>")
-                .append("</div>");
-        }
-        if (files.isEmpty()) {
-            rows.append("<div style='background:#fff;border:1px dashed #cbd5e1;border-radius:12px;padding:18px;text-align:center;color:#475569;font-size:13px;'>")
-                .append("Aucun fichier n’a encore été sélectionné sur le téléphone Hôte.<br/>Ajoutez des fichiers depuis l’application ClassMesh P2P du premier téléphone puis appuyez sur « Actualiser la liste ».")
-                .append("</div>");
+        if (!pinLocked) {
+            for (RelayEntry entry : files.values()) {
+                String sha = entry.sha256;
+                String metaSub = (sha != null && !sha.isEmpty())
+                    ? formatBytes(entry.size) + " · SHA-256 : <code>" + escapeHtml(sha.substring(0, Math.min(12, sha.length()))) + "</code>"
+                    : formatBytes(entry.size);
+                rows.append("<div style='background:#102247;border:1px solid #223e73;border-radius:14px;padding:14px;margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;'>")
+                    .append("<div><div style='font-weight:700;font-size:15px;color:#f8fafc;word-break:break-all;'>")
+                    .append(escapeHtml(entry.name))
+                    .append("</div><div style='font-size:12px;color:#9cb0d4;margin-top:4px;'>")
+                    .append(metaSub)
+                    .append("</div></div>")
+                    .append("<a href='/download/")
+                    .append(escapeHtml(entry.id))
+                    .append("' style='background:#2fb37c;color:#031812;text-decoration:none;padding:10px 16px;border-radius:10px;font-weight:700;font-size:13px;'>Télécharger</a>")
+                    .append("</div>");
+            }
+            if (files.isEmpty()) {
+                rows.append("<div style='background:#0d1c3a;border:1px dashed #2a477d;border-radius:14px;padding:18px;text-align:center;color:#9cb0d4;font-size:13px;'>")
+                    .append("Aucun fichier n’a encore été ajouté sur le téléphone Hôte.<br/>Dès qu’une ressource est ajoutée, elle apparaît automatiquement ici.")
+                    .append("</div>");
+            }
         }
 
         String modeBadge = LocalOnlyHotspotPlugin.isHotspotRunning()
-            ? "ClassMesh P2P · Wi-Fi éphémère 100 % hors-ligne"
-            : "ClassMesh P2P · Partage local sur le Wi-Fi actuel";
+            ? "ClassMesh P2P · Hub Mobile (Wi-Fi éphémère)"
+            : "ClassMesh P2P · Hub Mobile (Wi-Fi local)";
 
         String html = "<!doctype html><html lang='fr'><head><meta charset='utf-8'/>"
             + "<meta name='viewport' content='width=device-width,initial-scale=1'/>"
-            + "<title>ClassMesh P2P — Partage local Android</title></head>"
-            + "<body style='margin:0;background:#f8fafc;font-family:system-ui,-apple-system,sans-serif;padding:20px;max-width:680px;margin-inline:auto;'>"
+            + "<title>" + escapeHtml(hubName) + " — ClassMesh P2P</title></head>"
+            + "<body style='margin:0;background:#070f1f;color:#eef3fb;font-family:system-ui,-apple-system,sans-serif;padding:20px;max-width:720px;margin-inline:auto;'>"
             + "<div style='margin-bottom:18px;display:flex;justify-content:space-between;align-items:flex-end;gap:12px;flex-wrap:wrap;'>"
-            + "<div><span style='background:#d1fae5;color:#065f46;font-size:12px;font-weight:700;padding:4px 10px;border-radius:6px;'>" + modeBadge + "</span>"
-            + "<h1 style='margin:10px 0 4px;font-size:22px;color:#0f172a;'>Fichiers partagés sur ce téléphone</h1>"
-            + "<p style='margin:0;font-size:13px;color:#475569;'>Téléchargement direct en 1 clic sans limite de taille, sans internet.</p></div>"
-            + "<button type='button' onclick='location.reload()' style='background:#2563eb;color:#fff;border:0;padding:10px 14px;border-radius:8px;font-weight:700;font-size:13px;cursor:pointer;'>Actualiser la liste</button>"
+            + "<div><span style='background:#0b3b2c;border:1px solid #1f8a66;color:#5eead4;font-size:12px;font-weight:700;padding:4px 10px;border-radius:999px;'>" + modeBadge + "</span>"
+            + "<h1 style='margin:12px 0 4px;font-size:24px;color:#ffffff;'>" + escapeHtml(hubName) + "</h1>"
+            + "<p style='margin:0;font-size:13px;color:#9cb0d4;'>Téléchargement direct sans limite de taille, sans internet · Mise à jour automatique.</p></div>"
+            + "<button type='button' id='cm-refresh-btn' style='background:#2563eb;color:#fff;border:0;padding:10px 14px;border-radius:10px;font-weight:700;font-size:13px;cursor:pointer;'>Actualiser</button>"
             + "</div>"
+            + "<div id='cm-pin-gate' style='display:none;background:#1a1509;border:1px solid #9a6004;border-radius:14px;padding:16px;margin-bottom:16px;'>"
+            + "<div style='font-weight:700;font-size:14px;color:#fbbf24;margin-bottom:6px;'>Code PIN requis</div>"
+            + "<p style='margin:0 0 10px;font-size:12px;color:#e3c9a6;'>Entrez le code affiché sur le téléphone Hôte pour accéder aux fichiers.</p>"
+            + "<form id='cm-pin-form' style='display:flex;gap:8px;flex-wrap:wrap;'>"
+            + "<input id='cm-pin-input' inputmode='numeric' placeholder='Ex. 482910' style='flex:1;min-width:140px;background:#091224;border:1px solid #35548b;color:#fff;border-radius:10px;padding:10px 12px;font-family:monospace;font-size:15px;letter-spacing:0.15em;'/>"
+            + "<button type='submit' style='background:#e88c0d;color:#140b02;border:0;border-radius:10px;padding:10px 16px;font-weight:700;cursor:pointer;'>Déverrouiller</button>"
+            + "</form><div id='cm-pin-err' style='margin-top:8px;font-size:12px;color:#fca5a5;display:none;'>Code PIN incorrect.</div></div>"
             + "<div id='cm-relay-files'>" + rows + "</div>"
             + "<script>(function(){"
-            + "var box=document.getElementById('cm-relay-files');if(!box)return;"
-            + "var lastSig='';"
+            + "var box=document.getElementById('cm-relay-files');var gate=document.getElementById('cm-pin-gate');var pinErr=document.getElementById('cm-pin-err');var pinInput=document.getElementById('cm-pin-input');var pinForm=document.getElementById('cm-pin-form');var btn=document.getElementById('cm-refresh-btn');"
+            + "var params=new URLSearchParams(location.search);var currentPin=params.get('pin')||'';var lastSig='';"
+            + "if(pinInput&&currentPin)pinInput.value=currentPin;"
             + "function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;');}"
             + "function fmt(b){b=Number(b)||0;if(b>=1099511627776)return (b/1099511627776).toFixed(2).replace('.',',')+' To';if(b>=1073741824)return (b/1073741824).toFixed(2).replace('.',',')+' Go';if(b>=1048576)return (b/1048576).toFixed(1).replace('.',',')+' Mo';return Math.max(1,Math.round(b/1024))+' Ko';}"
-            + "function sig(list){return list.map(function(f){return [f.id,f.name,f.size,f.sha256].join('|');}).join('\\n');}"
+            + "function sig(list){return currentPin+'#'+list.map(function(f){return [f.id,f.name,f.size,f.sha256].join('|');}).join('\\n');}"
+            + "function dlHref(id){return '/download/'+encodeURIComponent(id)+(currentPin?'?pin='+encodeURIComponent(currentPin):'');}"
             + "function render(list){"
-            + "if(!list.length){box.innerHTML=\"<div style='background:#fff;border:1px dashed #cbd5e1;border-radius:12px;padding:18px;text-align:center;color:#475569;font-size:13px;'>Aucun fichier n’a encore été sélectionné sur le téléphone Hôte.<br/>Dès qu’un fichier est ajouté sur le téléphone Hôte, il apparaît automatiquement ici.</div>\";return;}"
+            + "if(!list.length){box.innerHTML=\"<div style='background:#0d1c3a;border:1px dashed #2a477d;border-radius:14px;padding:18px;text-align:center;color:#9cb0d4;font-size:13px;'>Aucun fichier n’a encore été ajouté sur le téléphone Hôte.<br/>Dès qu’une ressource est ajoutée, elle apparaît automatiquement ici.</div>\";return;}"
             + "box.innerHTML=list.map(function(f){var sha=f.sha256?\" · SHA-256 : <code>\"+esc(f.sha256.slice(0,12))+\"</code>\":'';"
-            + "return \"<div style='background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:14px;margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;'>\"+"
-            + "\"<div><div style='font-weight:700;font-size:15px;color:#0f172a;word-break:break-all;'>\"+esc(f.name)+\"</div>\"+"
-            + "\"<div style='font-size:12px;color:#64748b;margin-top:4px;'>\"+fmt(f.size)+sha+\"</div></div>\"+"
-            + "\"<a href='/download/\"+encodeURIComponent(f.id)+\"' style='background:#059669;color:#fff;text-decoration:none;padding:10px 16px;border-radius:8px;font-weight:700;font-size:13px;'>Télécharger</a></div>\";}).join('');}"
-            + "function poll(){fetch('/api/relay/status',{cache:'no-store'}).then(function(r){return r.ok?r.json():null;}).then(function(d){if(!d||!Array.isArray(d.files))return;var s=sig(d.files);if(s!==lastSig){lastSig=s;render(d.files);}}).catch(function(){});}"
-            + "poll();setInterval(poll,3000);document.addEventListener('visibilitychange',function(){if(!document.hidden)poll();});"
+            + "return \"<div style='background:#102247;border:1px solid #223e73;border-radius:14px;padding:14px;margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;'>\"+"
+            + "\"<div><div style='font-weight:700;font-size:15px;color:#f8fafc;word-break:break-all;'>\"+esc(f.name)+\"</div>\"+"
+            + "\"<div style='font-size:12px;color:#9cb0d4;margin-top:4px;'>\"+fmt(f.size)+sha+\"</div></div>\"+"
+            + "\"<a href='\"+dlHref(f.id)+\"' style='background:#2fb37c;color:#031812;text-decoration:none;padding:10px 16px;border-radius:10px;font-weight:700;font-size:13px;'>Télécharger</a></div>\";}).join('');}"
+            + "function poll(manual){var q=currentPin?'?pin='+encodeURIComponent(currentPin):'';fetch('/api/relay/status'+q,{cache:'no-store'}).then(function(r){return r.ok?r.json():null;}).then(function(d){if(!d)return;if(d.pinRequired&&!d.authorized){if(gate)gate.style.display='block';if(box)box.innerHTML='';if(pinErr&&(manual||currentPin))pinErr.style.display='block';lastSig='';return;}if(gate)gate.style.display='none';if(pinErr)pinErr.style.display='none';if(!Array.isArray(d.files))return;var s=sig(d.files);if(s!==lastSig){lastSig=s;render(d.files);}}).catch(function(){});}"
+            + "if(pinForm)pinForm.addEventListener('submit',function(e){e.preventDefault();currentPin=(pinInput.value||'').replace(/\\D+/g,'');poll(true);});"
+            + "if(btn)btn.addEventListener('click',function(){poll(true);});"
+            + "poll(false);setInterval(function(){poll(false);},3000);document.addEventListener('visibilitychange',function(){if(!document.hidden)poll(false);});"
             + "})();</script>"
             + "</body></html>";
 
@@ -916,7 +1047,7 @@ public class LocalRelayServerPlugin extends Plugin {
             + "Content-Type: text/html; charset=utf-8\r\n"
             + "Access-Control-Allow-Origin: *\r\n"
             + "Content-Length: " + body.length + "\r\n"
-            + "Cache-Control: no-store\r\n"
+            + "Cache-Control: no-store, no-cache, must-revalidate\r\n"
             + "Connection: close\r\n\r\n";
         out.write(headers.getBytes(StandardCharsets.US_ASCII));
         if (!headOnly) {
@@ -936,7 +1067,7 @@ public class LocalRelayServerPlugin extends Plugin {
         }
     }
 
-    private void streamFileWithRange(OutputStream out, RelayEntry entry, String rangeHeader, boolean headOnly)
+    private long streamFileWithRange(OutputStream out, RelayEntry entry, String rangeHeader, boolean headOnly)
         throws IOException {
         long fileSize = entry.size;
         long start = 0;
@@ -954,7 +1085,7 @@ public class LocalRelayServerPlugin extends Plugin {
                     String err = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */" + fileSize + "\r\nConnection: close\r\n\r\n";
                     out.write(err.getBytes(StandardCharsets.US_ASCII));
                     out.flush();
-                    return;
+                    return 0L;
                 }
                 isPartial = true;
             }
@@ -1032,6 +1163,7 @@ public class LocalRelayServerPlugin extends Plugin {
             }
         }
         out.flush();
+        return headOnly ? 0L : contentLength;
     }
 
     private void sendSimpleText(OutputStream out, int code, String reason, String text) throws IOException {
@@ -1066,6 +1198,11 @@ public class LocalRelayServerPlugin extends Plugin {
             }
         }
         files.clear();
+        downloadsByFile.clear();
+        connectedClientIps.clear();
+        totalDownloads.set(0L);
+        totalBytesServed.set(0L);
+        accessPin = "";
     }
 
     @Override

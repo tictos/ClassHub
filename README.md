@@ -24,38 +24,36 @@ ClassMesh P2P permet à un enseignant et à ses élèves (20 à 30+ appareils) d
 
 ## Captures d’écran
 
-> **Comment ajouter vos captures sur GitHub :** déposez simplement vos images dans le dossier [`docs/screenshots/`](docs/screenshots/) en respectant les noms de fichiers indiqués ci-dessous. Elles s’afficheront automatiquement dans cette page.
-
 ### 1. Version Desktop (Windows, macOS M1–M5 & Linux)
 
 | Écran d’accueil | Tableau de bord Hôte |
 | :---: | :---: |
 | ![Écran d'accueil ClassMesh](docs/screenshots/desktop-landing.png) | ![Tableau de bord Hôte](docs/screenshots/desktop-hub.png) |
-| *Démarrage du Hub local, accès libre ou connexion par PIN / QR* | *Gestion des fichiers partagés, compteurs en direct et accès rapide* |
+| *Démarrage du Hub local, accès libre ou connexion par PIN / QR* | *Gestion des fichiers partagés, compteurs en direct et QR Wi-Fi + Hub* |
 
 | Mode Vidéoprojecteur (Double QR) | Topologie orbitale de l’essaim P2P |
 | :---: | :---: |
 | ![Mode Vidéoprojecteur avec double QR Code](docs/screenshots/projector-mode.png) | ![Topologie orbitale animée de l'essaim P2P](docs/screenshots/topology-swarm.png) |
-| *Affichage plein écran grand format avec QR Wi-Fi et QR Hub espacés* | *Flux en temps réel Hôte (bleu) et P2P (émeraude) sans doublons fantômes* |
+| *Affichage plein écran grand format avec QR Wi-Fi et QR Hub espacés* | *Flux P2P animés entre pairs (émeraude), compteurs Hôte et économie Wi-Fi* |
 
-| Assistant Hotspot & QR Wi-Fi | Centre de téléchargements multi-plateforme |
+| Assistant Hotspot & Guide réseau | Centre de téléchargements multi-plateforme |
 | :---: | :---: |
 | ![Assistant Hotspot Windows, Linux et macOS M1-M5](docs/screenshots/hotspot-assistant.png) | ![Modale de téléchargement des versions](docs/screenshots/downloads-modal.png) |
-| *Intégration optionnelle du Wi-Fi au QR et guides Windows / Linux / macOS* | *Installateurs Windows x64/ARM64, macOS M1–M5 et projet Android Studio* |
+| *Guides hors-ligne dédiés : Wi-Fi éphémère, Windows, macOS (M1–M5), Linux et routeur* | *Installateurs Windows x64/ARM64, macOS M1–M5 et projet Android Studio* |
 
 ### 2. Application Mobile Android & Vue Étudiant
 
-| Espace Étudiant (Liste des ressources) | Relais en cascade & Wi-Fi éphémère Android |
+| Espace Étudiant (Liste des ressources) | Relais en cascade & Mode Professeur |
 | :---: | :---: |
-| ![Espace Étudiant sur mobile](docs/screenshots/android-student.png) | ![Relais Android même Wi-Fi ou Wi-Fi éphémère](docs/screenshots/android-relay.png) |
-| *Réception temps réel, bouton Actualiser et téléchargement direct* | *Partage relais sur le même Wi-Fi (recommandé) ou hotspot éphémère* |
+| <img src="docs/screenshots/android-student.png" alt="Espace Étudiant sur mobile" width="280" /> | <img src="docs/screenshots/student-teacher-upgrade.png" alt="Relais en cascade et passage en mode Professeur" width="280" /> |
+| *Réception temps réel, bouton Actualiser, filtres par OS et téléchargement direct* | *Relais même Wi-Fi / Wi-Fi éphémère et déverrouillage Professeur par PIN* |
 
-| Scanner QR intelligent | Bascule Professeur (PIN) |
+| Accueil Mobile Android (Héberger un Hub) | Tableau de bord Hub Mobile actif |
 | :---: | :---: |
-| ![Scanner QR intelligent Android](docs/screenshots/android-qr-scanner.png) | ![Passage en mode Professeur depuis un autre appareil](docs/screenshots/student-teacher-upgrade.png) |
-| *Connexion rapide au réseau Wi-Fi et au Hub en un scan* | *Publication de cours depuis un smartphone ou un second PC* |
+| <img src="docs/screenshots/android-mobile-landing.png" alt="Accueil Android pour héberger un Hub mobile" width="280" /> | <img src="docs/screenshots/android-mobile-hub.png" alt="Tableau de bord du Hub Mobile actif sur Android" width="280" /> |
+| *Lancement d’un Hub depuis le téléphone (Même Wi-Fi ou Wi-Fi éphémère, PIN optionnel)* | *Compteurs en direct, protection par PIN à 6 chiffres, QR plein écran et taille illimitée* |
 
-### 3. Thèmes & Adaptabilité (Optionnel)
+### 3. Thèmes & Adaptabilité
 
 | Mode Sombre (Défaut) | Mode Clair |
 | :---: | :---: |

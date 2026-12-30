@@ -41,16 +41,29 @@ import {
 } from './utils/cascadeRelay.ts';
 import {
   DEFAULT_ANDROID_RELAY_PORT,
+  clearAndroidRelayFiles,
+  configureAndroidMobileHub,
   getAndroidRelayServerStatus,
+  hasAndroidRelayStatusChanged,
+  pickAndStageAndroidRelayFiles,
+  removeAndroidRelayFile,
   stageAndroidRelayFile,
   stageAndroidRelayUri,
   startAndroidLocalHotspot,
   startAndroidRelayServer,
   stopAndroidLocalHotspot,
   stopAndroidRelayServer,
+  type AndroidRelayServerStatus,
 } from './utils/localOnlyHotspot.ts';
+import {
+  generateMobileHubPin,
+  normalizeMobileHubName,
+  type MobileHubNetworkMode,
+  type MobileHubSessionState,
+} from './utils/mobileHub.ts';
 import { TopBar, type TopBarNavItem } from './components/TopBar.tsx';
 import { LandingView } from './components/LandingView.tsx';
+import { MobileHubDashboard } from './components/MobileHubDashboard.tsx';
 import {
   HostDashboard,
   type HostNetworkSelfTest,
@@ -165,6 +178,12 @@ export default function App() {
   const [isAppInstalled, setIsAppInstalled] = useState<boolean>(() => isAppInstalledSync());
   const [nativeHubOrigin, setNativeHubOrigin] = useState<string>(() => getSavedHubOrigin());
   const [activeAndroidRelay, setActiveAndroidRelay] = useState<ActiveAndroidRelayInfo | null>(null);
+  const [mobileHub, setMobileHub] = useState<MobileHubSessionState | null>(null);
+  const [mobileHubStatus, setMobileHubStatus] = useState<
+    (AndroidRelayServerStatus & { urlQrDataUrl: string | null }) | null
+  >(null);
+  const [mobileHubBusy, setMobileHubBusy] = useState(false);
+  const [mobileHubError, setMobileHubError] = useState<string | null>(null);
 
   useEffect(() => {
     void detectClientArchAsync().then((arch) => setClientArch(arch));
@@ -928,6 +947,283 @@ export default function App() {
     };
   }, [isNativeApp, activeAndroidRelay]);
 
+  // Live telemetry/status polling while hosting a Mobile Hub on Android
+  useEffect(() => {
+    if (!isNativeApp || !mobileHub) return;
+    const qrOpts = {
+      ssid: mobileHub.mode === 'ephemeral_wifi' ? mobileHub.ssid : null,
+      password: mobileHub.mode === 'ephemeral_wifi' ? mobileHub.password : null,
+      pin: mobileHub.pin,
+    };
+    const intervalId = window.setInterval(() => {
+      void getAndroidRelayServerStatus(qrOpts)
+        .then((fresh) => {
+          if (!fresh?.running) return;
+          setMobileHubStatus((prev) =>
+            hasAndroidRelayStatusChanged(prev, fresh) ? fresh : prev
+          );
+        })
+        .catch(() => undefined);
+    }, 1500);
+    return () => window.clearInterval(intervalId);
+  }, [isNativeApp, mobileHub]);
+
+  const handleStartMobileHub = useCallback(
+    async (options: {
+      hubName: string;
+      mode: MobileHubNetworkMode;
+      requirePin: boolean;
+    }) => {
+      const normalizedName = normalizeMobileHubName(options.hubName);
+      const pin = options.requirePin ? generateMobileHubPin() : null;
+      setMobileHubBusy(true);
+      setMobileHubError(null);
+      try {
+        let ssid: string | null = null;
+        let password: string | null = null;
+        let wifiQrDataUrl: string | null = null;
+
+        if (options.mode === 'ephemeral_wifi') {
+          const hotspotRes = await startAndroidLocalHotspot();
+          if (hotspotRes.active) {
+            ssid = hotspotRes.ssid || null;
+            password = hotspotRes.password || null;
+            wifiQrDataUrl = hotspotRes.wifiQrDataUrl;
+          }
+        } else {
+          await stopAndroidLocalHotspot().catch(() => undefined);
+        }
+
+        const serverRes = await startAndroidRelayServer(
+          DEFAULT_ANDROID_RELAY_PORT,
+          { ssid, password, pin },
+          { hubName: normalizedName, pin }
+        );
+        setMobileHub({
+          hubName: normalizedName,
+          mode: options.mode,
+          pin,
+          ssid,
+          password,
+          wifiQrDataUrl,
+        });
+        setMobileHubStatus(serverRes);
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Impossible de démarrer le Hub sur ce téléphone.';
+        setMobileHubError(msg);
+        throw err;
+      } finally {
+        setMobileHubBusy(false);
+      }
+    },
+    []
+  );
+
+  const handleStopMobileHub = useCallback(async () => {
+    setMobileHubBusy(true);
+    try {
+      await stopAndroidRelayServer().catch(() => undefined);
+      await stopAndroidLocalHotspot().catch(() => undefined);
+    } finally {
+      setMobileHub(null);
+      setMobileHubStatus(null);
+      setMobileHubError(null);
+      setMobileHubBusy(false);
+    }
+  }, []);
+
+  const handleMobileHubPickFiles = useCallback(async () => {
+    if (!mobileHub) return;
+    setMobileHubBusy(true);
+    setMobileHubError(null);
+    try {
+      const next = await pickAndStageAndroidRelayFiles({
+        ssid: mobileHub.mode === 'ephemeral_wifi' ? mobileHub.ssid : null,
+        password: mobileHub.mode === 'ephemeral_wifi' ? mobileHub.password : null,
+        pin: mobileHub.pin,
+      });
+      setMobileHubStatus(next);
+    } catch (err) {
+      setMobileHubError(
+        err instanceof Error ? err.message : 'Impossible d’ajouter ces fichiers.'
+      );
+    } finally {
+      setMobileHubBusy(false);
+    }
+  }, [mobileHub]);
+
+  const handleMobileHubRemoveFile = useCallback(
+    async (fileId: string) => {
+      if (!mobileHub) return;
+      setMobileHubBusy(true);
+      setMobileHubError(null);
+      try {
+        const next = await removeAndroidRelayFile(fileId, {
+          ssid: mobileHub.mode === 'ephemeral_wifi' ? mobileHub.ssid : null,
+          password: mobileHub.mode === 'ephemeral_wifi' ? mobileHub.password : null,
+          pin: mobileHub.pin,
+        });
+        setMobileHubStatus(next);
+      } catch (err) {
+        setMobileHubError(
+          err instanceof Error ? err.message : 'Impossible de retirer ce fichier.'
+        );
+      } finally {
+        setMobileHubBusy(false);
+      }
+    },
+    [mobileHub]
+  );
+
+  const handleMobileHubClearFiles = useCallback(async () => {
+    if (!mobileHub) return;
+    setMobileHubBusy(true);
+    setMobileHubError(null);
+    try {
+      const next = await clearAndroidRelayFiles({
+        ssid: mobileHub.mode === 'ephemeral_wifi' ? mobileHub.ssid : null,
+        password: mobileHub.mode === 'ephemeral_wifi' ? mobileHub.password : null,
+        pin: mobileHub.pin,
+      });
+      setMobileHubStatus(next);
+    } catch (err) {
+      setMobileHubError(
+        err instanceof Error ? err.message : 'Impossible de vider les fichiers.'
+      );
+    } finally {
+      setMobileHubBusy(false);
+    }
+  }, [mobileHub]);
+
+  const handleMobileHubRename = useCallback(
+    async (nextName: string) => {
+      if (!mobileHub) return;
+      const normalized = normalizeMobileHubName(nextName);
+      setMobileHubBusy(true);
+      setMobileHubError(null);
+      try {
+        const next = await configureAndroidMobileHub({
+          hubName: normalized,
+          pin: mobileHub.pin,
+          ssid: mobileHub.mode === 'ephemeral_wifi' ? mobileHub.ssid : null,
+          password: mobileHub.mode === 'ephemeral_wifi' ? mobileHub.password : null,
+        });
+        setMobileHub((prev) => (prev ? { ...prev, hubName: normalized } : prev));
+        setMobileHubStatus(next);
+      } catch (err) {
+        setMobileHubError(
+          err instanceof Error ? err.message : 'Impossible de renommer le Hub.'
+        );
+      } finally {
+        setMobileHubBusy(false);
+      }
+    },
+    [mobileHub]
+  );
+
+  const handleMobileHubTogglePin = useCallback(
+    async (enabled: boolean) => {
+      if (!mobileHub) return;
+      const nextPin = enabled ? generateMobileHubPin() : null;
+      setMobileHubBusy(true);
+      setMobileHubError(null);
+      try {
+        const next = await configureAndroidMobileHub({
+          hubName: mobileHub.hubName,
+          pin: nextPin,
+          ssid: mobileHub.mode === 'ephemeral_wifi' ? mobileHub.ssid : null,
+          password: mobileHub.mode === 'ephemeral_wifi' ? mobileHub.password : null,
+        });
+        setMobileHub((prev) => (prev ? { ...prev, pin: nextPin } : prev));
+        setMobileHubStatus(next);
+      } catch (err) {
+        setMobileHubError(
+          err instanceof Error ? err.message : 'Impossible de modifier le code PIN.'
+        );
+      } finally {
+        setMobileHubBusy(false);
+      }
+    },
+    [mobileHub]
+  );
+
+  const handleMobileHubRegeneratePin = useCallback(async () => {
+    if (!mobileHub) return;
+    const nextPin = generateMobileHubPin();
+    setMobileHubBusy(true);
+    setMobileHubError(null);
+    try {
+      const next = await configureAndroidMobileHub({
+        hubName: mobileHub.hubName,
+        pin: nextPin,
+        ssid: mobileHub.mode === 'ephemeral_wifi' ? mobileHub.ssid : null,
+        password: mobileHub.mode === 'ephemeral_wifi' ? mobileHub.password : null,
+      });
+      setMobileHub((prev) => (prev ? { ...prev, pin: nextPin } : prev));
+      setMobileHubStatus(next);
+    } catch (err) {
+      setMobileHubError(
+        err instanceof Error ? err.message : 'Impossible de régénérer le code PIN.'
+      );
+    } finally {
+      setMobileHubBusy(false);
+    }
+  }, [mobileHub]);
+
+  const handleMobileHubSwitchMode = useCallback(
+    async (nextMode: MobileHubNetworkMode) => {
+      if (!mobileHub || mobileHub.mode === nextMode) return;
+      setMobileHubBusy(true);
+      setMobileHubError(null);
+      try {
+        let ssid: string | null = null;
+        let password: string | null = null;
+        let wifiQrDataUrl: string | null = null;
+
+        if (nextMode === 'ephemeral_wifi') {
+          const hotspotRes = await startAndroidLocalHotspot();
+          if (hotspotRes.active) {
+            ssid = hotspotRes.ssid || null;
+            password = hotspotRes.password || null;
+            wifiQrDataUrl = hotspotRes.wifiQrDataUrl;
+          }
+        } else {
+          await stopAndroidLocalHotspot().catch(() => undefined);
+        }
+
+        const fresh = await getAndroidRelayServerStatus({
+          ssid,
+          password,
+          pin: mobileHub.pin,
+        });
+        setMobileHub((prev) =>
+          prev
+            ? {
+                ...prev,
+                mode: nextMode,
+                ssid,
+                password,
+                wifiQrDataUrl,
+              }
+            : prev
+        );
+        setMobileHubStatus(fresh);
+      } catch (err) {
+        setMobileHubError(
+          err instanceof Error
+            ? err.message
+            : 'Impossible de changer de mode réseau.'
+        );
+      } finally {
+        setMobileHubBusy(false);
+      }
+    },
+    [mobileHub]
+  );
+
   const handleActivateRelay = async (
     readyFiles: SharedFileMeta[],
     relayMode: RelayNetworkMode = 'same_wifi'
@@ -1230,7 +1526,24 @@ export default function App() {
       )}
 
       <div className="flex-1 min-w-0">
-        {!session && (
+        {!session && mobileHub && (
+          <MobileHubDashboard
+            hubState={mobileHub}
+            status={mobileHubStatus}
+            busy={mobileHubBusy}
+            errorMessage={mobileHubError}
+            onPickFiles={handleMobileHubPickFiles}
+            onRemoveFile={handleMobileHubRemoveFile}
+            onClearAllFiles={handleMobileHubClearFiles}
+            onRenameHub={handleMobileHubRename}
+            onTogglePinProtection={handleMobileHubTogglePin}
+            onRegeneratePin={handleMobileHubRegeneratePin}
+            onSwitchNetworkMode={handleMobileHubSwitchMode}
+            onStopHub={handleStopMobileHub}
+          />
+        )}
+
+        {!session && !mobileHub && (
           <LandingView
             diagnostic={diagnostic}
             hubLock={hubLock}
@@ -1240,6 +1553,7 @@ export default function App() {
             nativeHubOrigin={nativeHubOrigin}
             onSaveNativeHubOrigin={handleSaveNativeHubOrigin}
             onStartHost={handleStartHost}
+            onStartMobileHub={handleStartMobileHub}
             onJoinSession={handleJoinSession}
             onJoinOpen={handleJoinOpen}
             onOpenSmartScanner={() => setScannerOpen(true)}

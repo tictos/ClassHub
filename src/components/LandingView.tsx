@@ -40,6 +40,7 @@ import {
 import { getOSLabel } from '../utils/osDetect.ts';
 
 import type { DynamicDownloadCTA } from '../utils/dynamicDownloads.ts';
+import type { MobileHubNetworkMode } from '../utils/mobileHub.ts';
 
 interface LandingViewProps {
   diagnostic: NetworkDiagnosticSummary | null;
@@ -50,6 +51,11 @@ interface LandingViewProps {
   nativeHubOrigin?: string;
   onSaveNativeHubOrigin?: (origin: string) => Promise<void> | void;
   onStartHost: (hubName: string) => Promise<void>;
+  onStartMobileHub?: (options: {
+    hubName: string;
+    mode: MobileHubNetworkMode;
+    requirePin: boolean;
+  }) => Promise<void>;
   onJoinSession: (pin: string, displayName: string) => Promise<void>;
   onJoinOpen: (displayName: string) => Promise<void>;
   onOpenSmartScanner?: () => void;
@@ -68,6 +74,7 @@ export const LandingView: React.FC<LandingViewProps> = ({
   nativeHubOrigin = '',
   onSaveNativeHubOrigin,
   onStartHost,
+  onStartMobileHub,
   onJoinSession,
   onJoinOpen,
   onOpenSmartScanner,
@@ -86,9 +93,10 @@ export const LandingView: React.FC<LandingViewProps> = ({
   const [hubOriginBusy, setHubOriginBusy] = useState(false);
   const [showPinForm, setShowPinForm] = useState(Boolean(initialPin));
   const [localError, setLocalError] = useState<string | null>(null);
-  const [androidShareMode, setAndroidShareMode] = useState<'same_wifi' | 'ephemeral_wifi'>(
+  const [androidShareMode, setAndroidShareMode] = useState<MobileHubNetworkMode>(
     'same_wifi'
   );
+  const [androidRequirePin, setAndroidRequirePin] = useState(false);
   const [androidHotspot, setAndroidHotspot] = useState<
     (LocalOnlyHotspotStatus & { wifiQrDataUrl: string | null }) | null
   >(null);
@@ -326,88 +334,64 @@ export const LandingView: React.FC<LandingViewProps> = ({
             )}
           </div>
 
-          {/* Native Android Hub IP Connector OR PC Host Launch Form */}
+          {/* Native Android Mobile Hub Host + Hub IP Connector OR PC Host Launch Form */}
           {isNativeApp ? (
             <div className="mt-6 pt-6 border-t border-slate-200 dark:border-[#1e335c] space-y-5">
+              {/* Primary Mobile Hub Hosting Card */}
               <form
                 onSubmit={async (e) => {
                   e.preventDefault();
-                  if (!hubOriginInput.trim()) return;
-                  setHubOriginBusy(true);
-                  try {
-                    await onSaveNativeHubOrigin?.(hubOriginInput);
-                  } finally {
-                    setHubOriginBusy(false);
+                  if (onStartMobileHub) {
+                    setAndroidHotspotBusy(true);
+                    setAndroidHotspotError(null);
+                    try {
+                      await onStartMobileHub({
+                        hubName: hubName.trim() || 'Hub Mobile ClassMesh',
+                        mode: androidShareMode,
+                        requirePin: androidRequirePin,
+                      });
+                    } catch (err) {
+                      setAndroidHotspotError(
+                        err instanceof Error
+                          ? err.message
+                          : 'Impossible de démarrer le Hub sur ce téléphone.'
+                      );
+                    } finally {
+                      setAndroidHotspotBusy(false);
+                    }
+                    return;
                   }
+                  await handleToggleAndroidHotspot();
                 }}
-                className="space-y-3"
+                className="space-y-3.5"
               >
                 <div className="flex flex-col sm:flex-row sm:items-end gap-3">
                   <div className="flex-1">
                     <label
-                      htmlFor="native-hub-ip-input"
-                      className="block text-xs font-semibold text-slate-700 dark:text-[#cbd7ee] mb-1.5"
+                      htmlFor="mobile-hub-name-input"
+                      className="block text-xs font-semibold text-slate-700 dark:text-[#d7e3f7] mb-1.5"
                     >
-                      Rejoindre un Hub PC ou Relais existant
+                      Nom de la salle / du Hub mobile
                     </label>
                     <input
-                      id="native-hub-ip-input"
+                      id="mobile-hub-name-input"
                       type="text"
-                      value={hubOriginInput}
-                      onChange={(e) => setHubOriginInput(e.target.value)}
-                      placeholder="Ex. 192.168.x.x:33455"
-                      className="w-full rounded-xl border cm-inset px-3.5 py-2.5 text-sm font-mono text-slate-950 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/25"
+                      value={hubName}
+                      onChange={(e) => setHubName(e.target.value)}
+                      maxLength={48}
+                      placeholder="Ex. Salle Info 204"
+                      className="w-full rounded-xl border cm-inset px-3.5 py-2.5 text-sm text-slate-950 dark:text-white placeholder:text-slate-400 dark:placeholder:text-[#7c90b0] focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/25"
                     />
                   </div>
                   <button
                     type="submit"
-                    disabled={hubOriginBusy || !hubOriginInput.trim()}
-                    className="inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-60 px-5 py-2.5 text-sm font-bold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[44px] w-full sm:w-auto"
+                    data-testid="mobile-host-hub-btn"
+                    disabled={androidHotspotBusy || isBusy}
+                    className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#2563eb] hover:bg-[#3b82f6] disabled:opacity-60 px-5 py-2.5 text-sm font-bold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[44px] w-full sm:w-auto"
                   >
-                    <Wifi className="w-4 h-4" aria-hidden="true" />
-                    {hubOriginBusy ? 'Connexion…' : 'Connecter au Hub'}
-                  </button>
-                </div>
-                <p className="text-xs text-slate-500 dark:text-[#8fa3c7]">
-                  {nativeHubOrigin
-                    ? `Hub cible : ${nativeHubOrigin}`
-                    : 'Saisissez l’adresse d’un autre appareil ou créez votre propre Wi-Fi éphémère ci-dessous.'}
-                </p>
-              </form>
-
-              {/* Native Android Local File Share (Same Wi-Fi by default + Optional Ephemeral Hotspot) */}
-              <div className="pt-4 border-t border-slate-200 dark:border-[#1e335c] space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-[#34d399]">
-                      <ShieldCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                      <span>Partage direct depuis ce téléphone</span>
-                    </div>
-                    <p className="mt-0.5 text-xs text-slate-500 dark:text-[#8fa3c7]">
-                      {androidShareMode === 'same_wifi'
-                        ? 'Diffuse vos fichiers directement sur votre Wi-Fi actuel sans faire changer de réseau.'
-                        : 'Crée un Wi-Fi éphémère temporaire lorsque aucun Wi-Fi commun n’est disponible.'}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    data-testid="android-hotspot-toggle-btn"
-                    onClick={() => void handleToggleAndroidHotspot()}
-                    disabled={androidHotspotBusy}
-                    className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60 w-full sm:w-auto min-h-[40px] ${
-                      isAndroidShareActive
-                        ? 'bg-red-600 hover:bg-red-500 text-white'
-                        : 'bg-[#2fb37c] hover:bg-[#3cc98f] text-[#031812]'
-                    }`}
-                  >
-                    <Wifi className="w-3.5 h-3.5" aria-hidden="true" />
-                    {androidHotspotBusy
-                      ? 'Démarrage…'
-                      : isAndroidShareActive
-                        ? 'Arrêter le partage'
-                        : androidShareMode === 'same_wifi'
-                          ? 'Partager sur ce Wi-Fi'
-                          : 'Créer un Wi-Fi éphémère'}
+                    <Smartphone className="w-4 h-4" aria-hidden="true" />
+                    {androidHotspotBusy ? 'Démarrage…' : 'Héberger le Hub (Mobile)'}
+                    <ArrowRight className="w-4 h-4" aria-hidden="true" />
                   </button>
                 </div>
 
@@ -440,6 +424,70 @@ export const LandingView: React.FC<LandingViewProps> = ({
                   </div>
                 )}
 
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-[#9cb0d4]">
+                  <label className="inline-flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={androidRequirePin}
+                      onChange={(e) => setAndroidRequirePin(e.target.checked)}
+                      className="rounded border-slate-400 dark:border-[#345184] bg-white dark:bg-[#091224] text-blue-600 focus:ring-blue-500"
+                    />
+                    Protéger l’accès par un code PIN (6 chiffres)
+                  </label>
+                  <span className="text-[11px] text-emerald-700 dark:text-[#34d399] font-semibold">
+                    Sans limite de taille · Port 33455
+                  </span>
+                </div>
+              </form>
+
+              {/* Compact Secondary Connector to an existing PC Hub / Relay */}
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (!hubOriginInput.trim()) return;
+                  setHubOriginBusy(true);
+                  try {
+                    await onSaveNativeHubOrigin?.(hubOriginInput);
+                  } finally {
+                    setHubOriginBusy(false);
+                  }
+                }}
+                className="pt-4 border-t border-slate-200 dark:border-[#1e335c] space-y-2.5"
+              >
+                <div className="flex flex-col sm:flex-row sm:items-end gap-3">
+                  <div className="flex-1">
+                    <label
+                      htmlFor="native-hub-ip-input"
+                      className="block text-xs font-semibold text-slate-700 dark:text-[#cbd7ee] mb-1.5"
+                    >
+                      Ou rejoindre un Hub PC / Mobile existant
+                    </label>
+                    <input
+                      id="native-hub-ip-input"
+                      type="text"
+                      value={hubOriginInput}
+                      onChange={(e) => setHubOriginInput(e.target.value)}
+                      placeholder="Ex. 192.168.x.x:33455"
+                      className="w-full rounded-xl border cm-inset px-3.5 py-2.5 text-sm font-mono text-slate-950 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/25"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={hubOriginBusy || !hubOriginInput.trim()}
+                    className="inline-flex items-center justify-center gap-2 rounded-xl border border-blue-300 dark:border-[#2c53a8] bg-blue-50/70 dark:bg-[#10244d] hover:bg-blue-100 dark:hover:bg-[#173570] disabled:opacity-60 px-4 py-2.5 text-xs sm:text-sm font-bold text-blue-900 dark:text-[#dbeafe] transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[44px] w-full sm:w-auto"
+                  >
+                    <Wifi className="w-4 h-4" aria-hidden="true" />
+                    {hubOriginBusy ? 'Connexion…' : 'Connecter'}
+                  </button>
+                </div>
+                {nativeHubOrigin && (
+                  <p className="text-xs text-slate-500 dark:text-[#8fa3c7]">
+                    Hub cible : <span className="font-mono">{nativeHubOrigin}</span>
+                  </p>
+                )}
+              </form>
+
+              <div className="space-y-3">
                 {isAndroidShareActive && (
                   <div
                     data-testid="android-landing-hotspot-card"
