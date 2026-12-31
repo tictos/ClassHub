@@ -4,10 +4,15 @@ on:
   workflow_dispatch:
     inputs:
       create_release:
-        description: "Publier aussi une GitHub Release (nécessite un tag v*)"
+        description: "Publier directement une GitHub Release"
         required: false
-        default: false
+        default: true
         type: boolean
+      release_tag:
+        description: "Nom du tag / de la version (ex: v1.0.0)"
+        required: false
+        default: "latest"
+        type: string
   push:
     tags:
       - "v*"
@@ -127,8 +132,8 @@ jobs:
       - name: Créer / mettre à jour la GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'latest' }}
-          name: ClassMesh P2P ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag || 'latest' }}
+          name: ClassMesh P2P ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag || 'latest' }}
           generate_release_notes: true
           draft: false
           prerelease: false
