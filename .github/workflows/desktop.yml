@@ -1,0 +1,135 @@
+name: Build Desktop (Windows Setup & macOS DMG)
+
+on:
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Publier aussi une GitHub Release (nécessite un tag v*)"
+        required: false
+        default: false
+        type: boolean
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: desktop-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    name: Windows Setup (.exe x64 & ARM64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Récupérer le dépôt
+        uses: actions/checkout@v4
+
+      - name: Configurer Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Installer les dépendances
+        run: npm install --no-audit --no-fund
+
+      - name: Générer les icônes (Windows .ico & Web/PWA)
+        run: node scripts/generate-icons.mjs
+
+      - name: Compiler les installateurs Windows Setup (x64 & ARM64)
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: npm run build:windows
+
+      - name: Vérifier les fichiers générés
+        run: ls -lh releases/
+
+      - name: Téléverser les artefacts Windows
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installers
+          if-no-files-found: error
+          retention-days: 30
+          path: |
+            releases/ClassMesh-P2P-*-win-x64-Setup.exe
+            releases/ClassMesh-P2P-*-win-arm64-Setup.exe
+
+  build-macos:
+    name: macOS DMG (Apple Silicon M1–M5 & Intel)
+    runs-on: macos-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Récupérer le dépôt
+        uses: actions/checkout@v4
+
+      - name: Configurer Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Installer les dépendances
+        run: npm install --no-audit --no-fund
+
+      - name: Générer les icônes (build/icon.ico & Web/PWA)
+        run: node scripts/generate-icons.mjs
+
+      - name: Compiler les installateurs macOS (.dmg & .zip)
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: npm run build:mac:dmg
+
+      - name: Vérifier les fichiers générés
+        run: ls -lh releases/
+
+      - name: Téléverser les artefacts macOS
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-installers
+          if-no-files-found: error
+          retention-days: 30
+          path: |
+            releases/ClassMesh-P2P-*-mac-arm64.dmg
+            releases/ClassMesh-P2P-*-mac-x64.dmg
+            releases/ClassMesh-P2P-*-mac-arm64.zip
+            releases/ClassMesh-P2P-*-mac-x64.zip
+
+  publish-release:
+    name: Publier la GitHub Release
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Télécharger les artefacts Windows
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-installers
+          path: release-assets
+
+      - name: Télécharger les artefacts macOS
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-installers
+          path: release-assets
+
+      - name: Générer les empreintes SHA-256
+        working-directory: release-assets
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Créer / mettre à jour la GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'latest' }}
+          name: ClassMesh P2P ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+          generate_release_notes: true
+          draft: false
+          prerelease: false
+          files: release-assets/*
