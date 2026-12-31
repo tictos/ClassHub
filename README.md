@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/screenshots/banner.jpeg" alt="ClassMesh P2P — Partage de fichiers hors-ligne pour salles de classe" width="100%" />
+</p>
+
 # ClassMesh P2P
 
 > **Partage de fichiers hors-ligne haute vitesse pour salles de classe** grâce à une architecture hybride **Serveur Local HTTP + Essaim WebRTC Mesh P2P**.
